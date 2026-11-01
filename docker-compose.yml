@@ -2,7 +2,7 @@ version: "3.8"
 
 services:
   ca_service:
-    image: debian:buster
+    image: debian:bookworm
     container_name: ca_service
     networks:
       - s4t
@@ -115,14 +115,14 @@ services:
         crossbar start
 
   iotronic-wstun:
-    image: docker.io/mdslab/iotronic-wstun:latest
+    image: lucadagati/iotronic-wstun:latest
     container_name: iotronic-wstun
     restart: unless-stopped
     networks:
       - s4t
     ports:
       - "8080:8080"
-      - "50001-50100:50001-50100"
+      - "51001-51100:50001-50100"
     volumes:
       - iotronic_ssl:/var/lib/iotronic/ssl
     entrypoint: ["/bin/sh", "-c"]
@@ -260,7 +260,7 @@ services:
 
 
   keystone:
-    image: docker.io/mdslab/iotronic-keystone
+    image: lucadagati/iotronic-keystone
     container_name: keystone
     restart: unless-stopped
     depends_on:
@@ -290,7 +290,7 @@ services:
 
       DB_CONNECTION_STRING: ${DB_CONNECTION_KEYSTONE}
     ports:
-      - "5000:5000"
+      - "5001:5000"
     volumes:
 #      - ./conf_keystone:/etc/keystone
       - keystone_data:/var/lib/keystone
@@ -390,7 +390,12 @@ services:
       exec tail -f /dev/null"
 
   iotronic-conductor:
-    image: docker.io/mdslab/iotronic-conductor:latest
+    # >>> CHANGED: build a local image (base image + Monitoring/metrics patch)
+    # instead of pulling lucadagati/iotronic-conductor:latest directly.
+    build:
+      context: ./custom_conductor
+      dockerfile: Dockerfile
+    image: local/iotronic-conductor:with-metrics
     container_name: iotronic-conductor
     restart: unless-stopped
     depends_on:
@@ -449,7 +454,7 @@ services:
         exec /usr/local/bin/startConductor"
 
   iotronic-wagent:
-    image: docker.io/mdslab/iotronic-wagent:latest
+    image: lucadagati/iotronic-wagent:latest
     container_name: iotronic-wagent
     restart: unless-stopped
     depends_on:
@@ -487,7 +492,7 @@ services:
         exec /usr/local/bin/iotronic-wamp-agent --config-file /etc/iotronic/iotronic.conf"
 
   iotronic-ui:
-    image: docker.io/mdslab/iotronic-ui:latest
+    image: lucadagati/iotronic-ui:latest
     container_name: iotronic-ui
     restart: unless-stopped
     depends_on:
@@ -504,7 +509,7 @@ services:
       - ./conf_ui:/etc/openstack-dashboard
 
   lightning-rod:
-    image: docker.io/mdslab/lrod:compose@sha256:<resolved-image-digest>
+    image: lucadagati/lrod:compose
     container_name: lightning-rod
     restart: unless-stopped
     privileged: true
@@ -541,4 +546,3 @@ volumes:
   lr_le:
   lr_nginx:
   lr_confs:
-

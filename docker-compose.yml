@@ -1,5 +1,3 @@
-version: "3.8"
-
 services:
   ca_service:
     image: debian:bookworm
@@ -7,53 +5,57 @@ services:
     networks:
       - s4t
     volumes:
-      - iotronic_ssl:/etc/ssl/iotronic  # Condiviso con iotronic-wstun
-    entrypoint: ["/bin/bash", "-c"]
+      - iotronic_ssl:/etc/ssl/iotronic
+    entrypoint: ["/bin/sh", "-c"]
+    healthcheck:
+      test: ["CMD", "test", "-f", "/etc/ssl/iotronic/crossbar.pem"]
+      interval: 5s
+      retries: 10
+      start_period: 15s
     command:
       - |
-        echo "[INFO] Installazione di OpenSSL..."
-        apt-get update && apt-get install -y openssl &&
-        
-        echo "[INFO] Generazione della Root CA..."
-        mkdir -p /etc/ssl/iotronic &&
-        cd /etc/ssl/iotronic &&
-        
-        openssl genrsa -out iotronic_CA.key 2048 &&
-        openssl req -x509 -new -nodes -key iotronic_CA.key -sha256 -days 18250 \
-          -subj "/C=IT/O=iotronic" -out iotronic_CA.pem &&
-        
-        echo "[INFO] Generazione della chiave privata e del certificato per Crossbar..."
-        openssl genrsa -out crossbar.key 2048 &&
-        openssl req -new -key crossbar.key -subj "/C=IT/O=iotronic/CN=crossbar" -out crossbar.csr &&
-        openssl x509 -req -in crossbar.csr -CA iotronic_CA.pem -CAkey iotronic_CA.key -CAcreateserial -out crossbar.pem -days 18250 -sha256 &&
-        
-        echo "[INFO] Impostazione permessi certificati..."
-        chmod 644 iotronic_CA.key iotronic_CA.pem crossbar.key crossbar.pem
-        chmod 755 /etc/ssl/iotronic
-        
-        echo "[INFO] Certificati generati con successo."
-        tail -f /dev/null
+        if [ -f /etc/ssl/iotronic/crossbar.pem ] && [ -f /etc/ssl/iotronic/iotronic_CA.pem ]; then
+          echo "[INFO] Certs already exist, skipping."
+        else
+          mkdir -p /etc/ssl/iotronic
+          cd /etc/ssl/iotronic
 
+          echo "[INFO] Generating Root CA..."
+          echo '{"CN":"iotronic","key":{"algo":"rsa","size":2048},"names":[{"C":"IT","O":"iotronic"}]}' \
+            | cfssl genkey -initca - \
+            | cfssljson -bare iotronic_CA
+
+          echo "[INFO] Generating Crossbar cert..."
+          echo '{"CN":"crossbar","hosts":["crossbar","localhost"],"key":{"algo":"rsa","size":2048},"names":[{"C":"IT","O":"iotronic"}]}' \
+            | cfssl gencert \
+                -ca=iotronic_CA.pem \
+                -ca-key=iotronic_CA-key.pem \
+                -profile=www - \
+            | cfssljson -bare crossbar
+
+          chmod 644 /etc/ssl/iotronic/*
+          echo "[INFO] Done."
+        fi
+
+        tail -f /dev/null
   crossbar:
     image: crossbario/crossbar
     container_name: crossbar
+    platform: linux/amd64
     restart: unless-stopped
     networks:
       - s4t
     volumes:
-      - iotronic_ssl:/node/.crossbar/ssl  # Condiviso con iotronic-wstun
+      - iotronic_ssl:/node/.crossbar/ssl # Condiviso con iotronic-wstun
       - crossbar_data:/node/.crossbar
     ports:
       - "8181:8181"
+    depends_on:
+      ca_service:
+        condition: service_healthy
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
-        echo "[INFO] Attesa dei certificati..."
-        while [ ! -f /node/.crossbar/ssl/crossbar.pem ] || [ ! -f /node/.crossbar/ssl/crossbar.key ]; do
-          sleep 2
-        done
-        echo "[INFO] Certificati trovati!"
-
         echo "[INFO] Scrittura configurazione Crossbar..."
         cat <<EOF > /node/.crossbar/config.json
         {
@@ -91,7 +93,7 @@ services:
                           "port": 8181,
                           "tls": {
                                 "chain_certificates": ["/node/.crossbar/ssl/iotronic_CA.pem"],
-                                "key": "/node/.crossbar/ssl/crossbar.key",
+                                "key": "/node/.crossbar/ssl/crossbar-key.pem",
                                 "certificate": "/node/.crossbar/ssl/crossbar.pem"
                           }
                         },
@@ -113,10 +115,10 @@ services:
 
         echo "[INFO] Avvio di Crossbar..."
         crossbar start
-
   iotronic-wstun:
     image: lucadagati/iotronic-wstun:latest
     container_name: iotronic-wstun
+    platform: linux/amd64
     restart: unless-stopped
     networks:
       - s4t
@@ -125,26 +127,18 @@ services:
       - "51001-51100:50001-50100"
     volumes:
       - iotronic_ssl:/var/lib/iotronic/ssl
+    depends_on:
+      ca_service:
+        condition: service_healthy
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
-        set -x  # DEBUG: Mostra i comandi eseguiti
-        echo "[INFO] Verifica permessi certificati..."
-        ls -l /var/lib/iotronic/ssl
-        while [ ! -e /var/lib/iotronic/ssl/iotronic_CA.pem ] || [ ! -e /var/lib/iotronic/ssl/crossbar.key ]; do
-          echo "[DEBUG] Certificati mancanti:"
-          ls -l /var/lib/iotronic/ssl
-          sleep 2
-        done
-
-        echo "[INFO] Certificati SSL trovati!"
-        ls -l /var/lib/iotronic/ssl
-
-        echo "[INFO] Avvio di iotronic-wstun..."
-        exec node /usr/local/lib/node_modules/@mdslab/wstun/bin/wstun.js -r -s 8080 --ssl=true --key=/var/lib/iotronic/ssl/iotronic_CA.key --cert=/var/lib/iotronic/ssl/iotronic_CA.pem
-
+        exec node /usr/local/lib/node_modules/@mdslab/wstun/bin/wstun.js \
+          -r -s 8080 --ssl=true \
+          --key=/var/lib/iotronic/ssl/iotronic_CA-key.pem \
+          --cert=/var/lib/iotronic/ssl/iotronic_CA.pem
   iotronic-db:
-    image: mariadb:focal
+    image: mariadb:11
     container_name: iotronic-db
     restart: unless-stopped
     networks:
@@ -159,7 +153,17 @@ services:
     volumes:
       - unime_iotronic_db_data:/var/lib/mysql
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-punime"]
+      test:
+        [
+          "CMD",
+          "mariadb-admin",
+          "ping",
+          "-h",
+          "localhost",
+          "-u",
+          "root",
+          "-punime",
+        ]
       interval: 10s
       retries: 5
       start_period: 40s
@@ -172,32 +176,33 @@ services:
         echo "Verifica inizializzazione del database..."
         if [ ! -d "/var/lib/mysql/mysql" ]; then
             echo "Inizializzazione del database in corso..."
-            mysql_install_db --user=mysql --ldata=/var/lib/mysql
+            mariadb-install-db --user=mysql --datadir=/var/lib/mysql
         fi
 
         echo "Avvio di MariaDB..."
-        mysqld_safe --bind-address=0.0.0.0 \
+        mariadbd --user=mysql \
+               --bind-address=0.0.0.0 \
                --max_connections=4096 \
                --collation-server=utf8_general_ci \
                --character-set-server=utf8 \
-               --innodb-buffer-pool-size=1G \
+               --innodb-buffer-pool-size=256M \
                --innodb-flush-log-at-trx-commit=1 \
                --innodb-file-per-table=1 &
         PID_MYSQL=$$!
 
         echo "Attesa che MariaDB sia pronto..."
-        while ! mysqladmin ping -h "localhost" --silent; do
+        while ! mariadb-admin ping -h "localhost" --silent; do
             echo "MariaDB non ancora pronto. Controllo i log..."
             sleep 2
         done
 
         echo "MariaDB è pronto. Verifica database..."
 
-        if mysql -uroot -p$${MYSQL_ROOT_PASSWORD} -e "USE $${MYSQL_DATABASE};" 2>/dev/null; then
+        if mariadb -uroot -p$${MYSQL_ROOT_PASSWORD} -e "USE $${MYSQL_DATABASE};" 2>/dev/null; then
             echo "Il database '${MYSQL_DATABASE}' esiste già."
         else
             echo "Creazione del database e dell'utente..."
-            mysql -uroot -p$${MYSQL_ROOT_PASSWORD} <<EOF
+            mariadb -uroot -p$${MYSQL_ROOT_PASSWORD} <<EOF
         CREATE DATABASE IF NOT EXISTS $${MYSQL_DATABASE};
         CREATE USER IF NOT EXISTS '$${MYSQL_USER}'@'%' IDENTIFIED BY '$${MYSQL_PASSWORD}';
         CREATE USER 'root'@'%' IDENTIFIED BY 'unime';
@@ -212,8 +217,6 @@ services:
         echo "MariaDB avviato correttamente!"
         wait $$PID_MYSQL
 
-
-        
   rabbitmq:
     image: rabbitmq:3.7-management
     container_name: rabbitmq
@@ -243,25 +246,22 @@ services:
       - s4t
     entrypoint: ["/bin/sh", "-c"]
     command: >
-      echo 'Aspettando RabbitMQ...';
-      for i in {1..30}; do
+      echo 'Aspettando RabbitMQ...'; for i in {1..30}; do
         if rabbitmqctl status; then
           echo 'RabbitMQ è pronto!';
           break;
         fi
         echo 'RabbitMQ non ancora pronto, riprovo in 5 secondi...';
         sleep 5;
-      done;
-      echo "Configurazione dell'utente openstack...";
-      rabbitmqctl add_user openstack unime;
-      rabbitmqctl set_permissions openstack '.*' '.*' '.*';
-      rabbitmqctl set_user_tags openstack administrator;
-      echo 'Utente openstack creato con successo.';
-
+      done; echo "Configurazione dell'utente openstack..."; rabbitmqctl add_user
+      openstack unime; rabbitmqctl set_permissions openstack '.*' '.*' '.*';
+      rabbitmqctl set_user_tags openstack administrator; echo 'Utente openstack
+      creato con successo.';
 
   keystone:
     image: lucadagati/iotronic-keystone
     container_name: keystone
+    platform: linux/amd64
     restart: unless-stopped
     depends_on:
       iotronic-db:
@@ -292,7 +292,7 @@ services:
     ports:
       - "5001:5000"
     volumes:
-#      - ./conf_keystone:/etc/keystone
+      #      - ./conf_keystone:/etc/keystone
       - keystone_data:/var/lib/keystone
       - /var/log/keystone:/var/log/keystone
       - /var/log/keystone-api:/var/log/apache2
@@ -329,7 +329,7 @@ services:
       FLUSH PRIVILEGES;
       EOF
 
-      
+
       echo '[INFO] Creazione delle cartelle per le chiavi Fernet e credenziali...';
       mkdir -p /etc/keystone/fernet-keys;
       mkdir -p /etc/keystone/credential-keys;
@@ -365,27 +365,99 @@ services:
         echo '[INFO] Apache è già in esecuzione.';
       fi
 
-      echo '[INFO] Creazione dei servizi di Iotronic...';
-      su -s /bin/sh -c 'openstack project create --domain default --description \"Service Project\" service' keystone;
-      su -s /bin/sh -c 'openstack service create iot --name Iotronic' keystone;
-      echo '[INFO] Iotronic User Create...';
-      su -s /bin/sh -c 'openstack user create --password unime iotronic' keystone;
-      
-      echo '[INFO] Iotronic roles...';
-      su -s /bin/sh -c 'openstack role add --project service --user iotronic admin' keystone;
-      su -s /bin/sh -c 'openstack role create admin_iot_project' keystone;
-      su -s /bin/sh -c 'openstack role create manager_iot_project' keystone;
-      su -s /bin/sh -c 'openstack role create user_iot' keystone;
-      su -s /bin/sh -c 'openstack role add --project service --user iotronic admin_iot_project' keystone;
-      su -s /bin/sh -c 'openstack role add --project admin --user admin admin_iot_project' keystone;
+      # Apache is started in the background above and needs a few seconds to
+      # bind :5000. Without this wait every 'openstack' call below fails with
+      # 'Connection refused', the guard on 'service list' then wrongly decides
+      # the iot service is missing, all the creates fail too, and the script
+      # still reports success and marks itself healthy with an empty catalog.
+      # Horizon's IoT section is broken as a result. See
+      # docs/Keystone_Bootstrap_Race_Report.md.
+      echo '[INFO] Attendo che Keystone risponda su :5000...';
+      KEYSTONE_UP=0;
+      for i in $$(seq 1 60); do
+        if (echo > /dev/tcp/127.0.0.1/5000) >/dev/null 2>&1; then
+          KEYSTONE_UP=1; echo \"[INFO] Keystone risponde dopo $${i} tentativi.\"; break;
+        fi;
+        sleep 2;
+      done;
+      if [ \"$$KEYSTONE_UP\" != \"1\" ]; then
+        echo '[ERROR] Keystone non risponde su :5000 dopo 120s. La creazione dei servizi fallirà.';
+      fi;
 
-      echo '[INFO] Iotronic endpoints...';
-      su -s /bin/sh -c 'openstack endpoint create --region RegionOne iot public http://iotronic-conductor:8812' keystone;
-      su -s /bin/sh -c 'openstack endpoint create --region RegionOne iot internal http://iotronic-conductor:8812' keystone;
-      su -s /bin/sh -c 'openstack endpoint create --region RegionOne iot admin http://iotronic-conductor:8812' keystone;
-      echo '[INFO] End of configuration!';  
-      
-      touch /tmp/keystone-setup-done;  
+      # Where the PUBLIC iot endpoint should point. Defaults to the conductor,
+      # so the plain stack is unchanged. The audit overlay sets this to the
+      # audit proxy, which is how the proxy gets into Horizon's path: Horizon
+      # holds no conductor URL, it resolves the service through this catalog.
+      #
+      # This is deliberately decided HERE rather than by the proxy itself. The
+      # proxy sits in the request path of every operator action, and writing
+      # the catalog needs admin rights, so putting the two together would give
+      # the most exposed component the ability to rewrite service discovery.
+      # Keystone already holds these credentials and already owns the catalog.
+      PUBLIC_IOT_URL=\"$${IOT_PUBLIC_ENDPOINT_URL:-http://iotronic-conductor:8812}\";
+
+      echo '[INFO] Creazione dei servizi di Iotronic...';
+      if ! su -s /bin/sh -c 'openstack service list --format value -c Type' keystone | grep -q '^iot$'; then
+        su -s /bin/sh -c 'openstack project create --domain default --description \"Service Project\" service' keystone;
+        su -s /bin/sh -c 'openstack service create iot --name Iotronic' keystone;
+        echo '[INFO] Iotronic User Create...';
+        su -s /bin/sh -c 'openstack user create --password unime iotronic' keystone;
+
+        echo '[INFO] Iotronic roles...';
+        su -s /bin/sh -c 'openstack role add --project service --user iotronic admin' keystone;
+        su -s /bin/sh -c 'openstack role create admin_iot_project' keystone;
+        su -s /bin/sh -c 'openstack role create manager_iot_project' keystone;
+        su -s /bin/sh -c 'openstack role create user_iot' keystone;
+        su -s /bin/sh -c 'openstack role add --project service --user iotronic admin_iot_project' keystone;
+        su -s /bin/sh -c 'openstack role add --project admin --user admin admin_iot_project' keystone;
+
+        echo '[INFO] Iotronic endpoints...';
+        su -s /bin/sh -c \"openstack endpoint create --region RegionOne iot public $$PUBLIC_IOT_URL\" keystone;
+        su -s /bin/sh -c 'openstack endpoint create --region RegionOne iot internal http://iotronic-conductor:8812' keystone;
+        su -s /bin/sh -c 'openstack endpoint create --region RegionOne iot admin http://iotronic-conductor:8812' keystone;
+        echo '[INFO] Comandi di creazione Iotronic eseguiti.';
+      else
+        echo '[INFO] Iotronic service already exists, skipping creation.';
+      fi;
+
+      # RECONCILE the public endpoint on EVERY boot, not only on first
+      # creation. The block above is skipped once the iot service exists, so
+      # without this, changing IOT_PUBLIC_ENDPOINT_URL on an existing
+      # deployment would silently do nothing: the catalog keeps its old value,
+      # Horizon keeps bypassing the proxy, and the proxy keeps reporting
+      # healthy while recording no operator action at all.
+      echo '[INFO] Riconciliazione endpoint pubblico iot...';
+      EP_ID=$$(su -s /bin/sh -c 'openstack endpoint list --service iot --interface public -f value -c ID' keystone 2>/dev/null | tr -d '\r');
+      EP_URL=$$(su -s /bin/sh -c 'openstack endpoint list --service iot --interface public -f value -c URL' keystone 2>/dev/null | tr -d '\r');
+      if [ -z \"$$EP_ID\" ]; then
+        echo '[WARN] nessun endpoint pubblico iot da riconciliare.';
+      elif [ \"$$EP_URL\" = \"$$PUBLIC_IOT_URL\" ]; then
+        echo \"[INFO] endpoint pubblico iot gia corretto: $$PUBLIC_IOT_URL\";
+      else
+        su -s /bin/sh -c \"openstack endpoint set $$EP_ID --url $$PUBLIC_IOT_URL\" keystone;
+        echo \"[INFO] endpoint pubblico iot: $$EP_URL -> $$PUBLIC_IOT_URL\";
+        echo '[INFO] Horizon rilegge il catalogo solo con un nuovo token: fare logout e login.';
+      fi;
+
+      # The creates above are not error checked individually, so verify the
+      # end state rather than trusting that they worked. A silent empty
+      # catalog is the failure mode this whole block exists to prevent.
+      echo '[INFO] Verifica finale del catalogo...';
+      if su -s /bin/sh -c 'openstack service list --format value -c Type' keystone 2>/dev/null | grep -q '^iot$'; then
+        echo '[INFO] OK: il servizio iot e presente nel catalogo Keystone.';
+      else
+        echo '[ERROR] ============================================================';
+        echo '[ERROR] FALLITO: il servizio iot NON e nel catalogo Keystone.';
+        echo '[ERROR] Horizon non trovera la sezione IoT e il conductor non';
+        echo '[ERROR] riuscira ad autenticarsi. Controlla i messaggi';
+        echo '[ERROR] Connection refused verso http://keystone:5000/v3 qui sopra.';
+        echo '[ERROR] Riparazione manuale: docs/Keystone_Bootstrap_Race_Report.md';
+        echo '[ERROR] ============================================================';
+      fi;
+
+      echo '[INFO] End of configuration!';
+
+      touch /tmp/keystone-setup-done;
 
       exec tail -f /dev/null"
 
@@ -413,9 +485,7 @@ services:
       DB_HOST: ${DB_HOST}
       IOTRONIC_DB_NAME: ${IOTRONIC_DB_NAME}
       IOTRONIC_DB_USER: ${IOTRONIC_DB_USER}
-      IOTRONIC_DBPASS: ${IOTRONIC_DBPASS}
-
-            # Stringa di connessione
+      IOTRONIC_DBPASS: ${IOTRONIC_DBPASS} # Stringa di connessione
       DB_CONNECTION_STRING: ${DB_CONNECTION_STRING}
 
       # Credenziali OpenStack
@@ -449,13 +519,15 @@ services:
         chown -R iotronic:iotronic /var/log/iotronic;
         echo '[INFO] Avvio di Iotronic Conductor...';
         echo '[INFO] End of configuration!';  
-      
+
         touch /tmp/conductor-setup-done;  
         exec /usr/local/bin/startConductor"
 
   iotronic-wagent:
     image: lucadagati/iotronic-wagent:latest
     container_name: iotronic-wagent
+    hostname: iotronic-wagent
+    platform: linux/amd64
     restart: unless-stopped
     depends_on:
       iotronic-db:
@@ -463,6 +535,8 @@ services:
       rabbitmq:
         condition: service_healthy
       iotronic-conductor:
+        condition: service_healthy
+      ca_service:
         condition: service_healthy
     networks:
       - s4t
@@ -484,16 +558,35 @@ services:
     volumes:
       - ./conf_wagent:/etc/iotronic
       - iotronic_logs:/var/log/iotronic
+      - wagent_outbox:/var/lib/wagent
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import socket; socket.create_connection(('crossbar', 8181), timeout=3)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
     command: >
       /bin/bash -c "
         echo '[INFO] Configurazione dei permessi sui log...';
         chown -R iotronic:iotronic /var/log/iotronic;
+        echo '[INFO] Inizializzazione outbox...';
+        mkdir -p /var/lib/wagent;
+        python3 -c 'import sys; sys.path.insert(0, \"/etc/iotronic\"); from wagent_outbox import init_db; init_db()';
+        echo '[INFO] Pulizia registrazioni wagent obsolete...';
+        python3 -c 'import pymysql; conn = pymysql.connect(host=\"iotronic-db\", user=\"iotronic\", password=\"unime\", database=\"iotronic\"); conn.cursor().execute(\"UPDATE wampagents SET online=0 WHERE ragent=1\"); conn.commit(); conn.close(); print(\"[INFO] Stale wampagent registrations cleared.\")';
         echo '[INFO] Avvio del Wagent...';
         exec /usr/local/bin/iotronic-wamp-agent --config-file /etc/iotronic/iotronic.conf"
 
   iotronic-ui:
     image: lucadagati/iotronic-ui:latest
     container_name: iotronic-ui
+    platform: linux/amd64
     restart: unless-stopped
     depends_on:
       iotronic-db:
@@ -503,13 +596,14 @@ services:
     networks:
       - s4t
     ports:
-      - "80:80"
+      - "8088:80"
     volumes:
       - iotronic-ui_logs:/var/log/apache2
       - ./conf_ui:/etc/openstack-dashboard
 
   lightning-rod:
     image: lucadagati/lrod:compose
+    platform: linux/amd64
     container_name: lightning-rod
     restart: unless-stopped
     privileged: true
@@ -517,6 +611,9 @@ services:
       - s4t
     ports:
       - "1474:1474"
+    depends_on:
+      iotronic-wagent:
+        condition: service_healthy
     volumes:
       - lr_var:/var/lib/iotronic
       - lr_le:/etc/letsencrypt/
@@ -526,7 +623,10 @@ services:
     tty: true
     entrypoint: /bin/sh
     command: >
-      -c "sed -i \"s|self\\.wstun_ip *= .*|self.wstun_ip = \\\"iotronic-wstun\\\"|\" /usr/local/lib/python3*/site-packages/iotronic_lightningrod/modules/service_manager.py && exec startLR"
+      -c "pip install cbor2 cbor && sed -i \"s|self\\.wstun_ip *=
+      .*|self.wstun_ip = \\\"iotronic-wstun\\\"|\"
+      /usr/local/lib/python3*/site-packages/iotronic_lightningrod/modules/service_manager.py
+      && exec startLR"
 
 networks:
   s4t:
@@ -546,3 +646,4 @@ volumes:
   lr_le:
   lr_nginx:
   lr_confs:
+  wagent_outbox:

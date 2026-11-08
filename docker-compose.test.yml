@@ -1,0 +1,19 @@
+# Isolated test overlay for the s4t checkout.
+#
+# docker-compose.ditto.yml pins two volumes to fixed global names
+# (ditto_mongodb_data, s4t_audit_data), so they are shared by ANY project
+# on this Docker host -- including the real deployment. This overlay
+# renames them to throwaway test volumes so a test run cannot read or
+# write the real digital-twin and audit data.
+#
+# Every other volume is already isolated by the project name (-p s4t).
+#
+# Usage (from this folder, with the real stack stopped):
+#   docker compose -p s4t -f docker-compose.yml -f docker-compose.ditto.yml \
+#     -f docker-compose.test.yml up -d --build
+
+volumes:
+  ditto_mongodb_data:
+    name: s4t_test_ditto_mongodb_data
+  s4t_audit_data:
+    name: s4t_test_audit_data

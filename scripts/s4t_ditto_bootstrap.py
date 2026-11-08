@@ -449,10 +449,22 @@ def verify(http, opts):
     path = f"/api/2/connections/{urllib.parse.quote(opts.connection_id)}"
 
     # live status, which is where a bad credential or a missing queue shows up
-    code, st = http.call("GET", path + "/status", user=opts.devops_user,
-                         password=opts.devops_pass, mutating=False)
+    # A freshly created connection reports liveStatus <unknown> (client
+    # "initialized") for a few seconds before its AMQP client is up, so a
+    # single read straight after creation races it. Poll while it is still
+    # <unknown>; any other non-open value is a real failure and stops at once.
+    deadline = time.monotonic() + opts.live_wait
+    while True:
+        code, st = http.call("GET", path + "/status", user=opts.devops_user,
+                             password=opts.devops_pass, mutating=False)
+        live = st.get("liveStatus") or st.get("connectionStatus") \
+            if code == 200 else None
+        if code != 200 or live != "unknown" or time.monotonic() >= deadline:
+            break
+        LOG.info("connection liveStatus <unknown>, client still starting; "
+                 "retrying")
+        time.sleep(2)
     if code == 200:
-        live = st.get("liveStatus") or st.get("connectionStatus")
         LOG.info("verified: connection liveStatus <%s>", live)
         if live not in (None, "open"):
             LOG.error("VERIFY FAILED: liveStatus is <%s>, not open.", live)
@@ -516,6 +528,7 @@ def load_opts(args):
 
     o.wait_attempts = int(env("BOOTSTRAP_WAIT_ATTEMPTS", "60"))
     o.wait_interval = float(env("BOOTSTRAP_WAIT_INTERVAL", "5"))
+    o.live_wait = float(env("BOOTSTRAP_LIVE_WAIT", "30"))
     return o
 
 

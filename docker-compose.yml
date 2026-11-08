@@ -1,6 +1,6 @@
 services:
   ca_service:
-    image: debian:bookworm
+    image: cfssl/cfssl
     container_name: ca_service
     networks:
       - s4t
@@ -124,7 +124,7 @@ services:
       - s4t
     ports:
       - "8080:8080"
-      - "51001-51100:50001-50100"
+      - "50001-50100:50001-50100"
     volumes:
       - iotronic_ssl:/var/lib/iotronic/ssl
     depends_on:

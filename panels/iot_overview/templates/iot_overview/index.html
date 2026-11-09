@@ -698,7 +698,10 @@
           var ctl = "";
           if (twin.can_write && rule) { ctl = '<div class="dc-ctl">' + control(n, rule, current) + '</div>'; }
           else if (twin.can_write && !rule) { ctl = '<span class="dc-sub" style="font-size:12px">not on the allow list</span>'; }
-          if (twin.can_write && p) {
+          // Withdraw only while the request is still waiting. Once the device
+          // reports the requested value the request has done its job, so
+          // there is nothing left to withdraw.
+          if (twin.can_write && p && p.state !== "converged") {
             ctl += '<div style="margin-top:4px"><button type="button" class="dc-link" data-withdraw="' + esc(n) + '">withdraw request</button></div>';
           }
           return '<tr' + ((n in staged) ? ' class="staged"' : "") + '><td><strong>' + esc(label(n)) + '</strong>' +

@@ -364,15 +364,38 @@ def board_activity(request, uuid):
         v = request.GET.get(k)
         if v:
             params[k] = v[:128]
+    def unavailable(reason):
+        # Say WHICH part failed, so the page points at the right container
+        # instead of a bare "unavailable". No internal detail beyond that.
+        LOG.warning("iot_overview: activity unavailable for %s: %s", uuid, reason)
+        return JsonResponse({"events": [], "has_more": False, "operators": [],
+                             "error": "Activity unavailable: %s" % reason})
+
     try:
         r = requests.get("%s/board/%s/events" % (DASHBOARD.rstrip("/"), uuid),
                          params=params, timeout=READ_TIMEOUT)
-        r.raise_for_status()
-        data = r.json() or {}
+    except requests.exceptions.Timeout:
+        return unavailable("the audit service (s4t-audit-logger) did not "
+                           "answer within %g s" % READ_TIMEOUT)
+    except requests.exceptions.ConnectionError:
+        return unavailable("cannot reach the audit service (s4t-audit-logger) "
+                           "at %s; is it running?" % DASHBOARD)
     except Exception as exc:
-        LOG.warning("iot_overview: activity unavailable for %s: %s", uuid, exc)
-        return JsonResponse({"events": [], "has_more": False, "operators": [],
-                             "error": "activity unavailable"})
+        return unavailable("request failed (%s)" % exc.__class__.__name__)
+    if r.status_code == 404:
+        return unavailable("the audit service has no activity search "
+                           "(HTTP 404); its image may be older than this panel")
+    if r.status_code >= 400:
+        try:
+            detail = (r.json() or {}).get("error") or ""
+        except ValueError:
+            detail = ""
+        return unavailable("the audit service answered HTTP %d%s"
+                           % (r.status_code, (": " + detail) if detail else ""))
+    try:
+        data = r.json() or {}
+    except ValueError:
+        return unavailable("the audit service returned an unreadable answer")
     out = []
     for e in data.get("events") or []:
         a = e.get("action") or {}

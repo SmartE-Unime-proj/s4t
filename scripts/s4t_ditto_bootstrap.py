@@ -69,12 +69,44 @@ def env(name, default=None, required=False):
     return v
 
 
+# Answers that mean "Ditto is busy right now", not "the request is wrong".
+# 0 is this class's own code for a timeout or socket error. Every call this
+# script makes is a GET or an idempotent PUT, so repeating one is safe: a PUT
+# that did land before the timeout simply answers 204 the second time.
+TRANSIENT = {0, 429, 502, 503, 504}
+
+
 class Http:
-    def __init__(self, base, dry_run=False):
+    def __init__(self, base, dry_run=False, retries=5, backoff=3.0):
         self.base = base.rstrip("/")
         self.dry_run = dry_run
+        self.retries = max(1, retries)
+        self.backoff = backoff
 
-    def call(self, method, path, body=None, user=None, password=None, mutating=True):
+    def call(self, method, path, body=None, user=None, password=None,
+             mutating=True, retry=True):
+        """One request, repeated on a transient failure.
+
+        A freshly started Ditto answers 503 enforcement.timeout for a while,
+        and under emulation a connection update can take longer than the
+        socket timeout. Both used to fail the whole one-shot bootstrap, and
+        with it every service that waits for it, on the first attempt.
+        """
+        attempts = self.retries if retry else 1
+        for i in range(1, attempts + 1):
+            code, data = self._once(method, path, body, user, password, mutating)
+            if code not in TRANSIENT or i == attempts:
+                return code, data
+            wait = min(self.backoff * i, 15)
+            LOG.warning("%s %s answered %s (%s), retry %d/%d in %.0fs",
+                        method, path, code,
+                        (data.get("error") or data.get("message") or "")[:80]
+                        if isinstance(data, dict) else "",
+                        i, attempts - 1, wait)
+            time.sleep(wait)
+        return code, data
+
+    def _once(self, method, path, body, user, password, mutating):
         url = f"{self.base}{path}"
         if self.dry_run and mutating:
             LOG.info("DRY RUN %s %s", method, path)
@@ -122,7 +154,7 @@ def wait_for_ditto(http, devops_user, devops_pass, attempts, interval):
     for i in range(1, attempts + 1):
         if not gateway_ok:
             code, _ = http.call("GET", "/status", user=devops_user,
-                                password=devops_pass, mutating=False)
+                                password=devops_pass, mutating=False, retry=False)
             if code == 200:
                 LOG.info("gateway answered after %d attempt(s)", i)
                 gateway_ok = True
@@ -135,7 +167,7 @@ def wait_for_ditto(http, devops_user, devops_pass, attempts, interval):
 
         # routed to the connectivity service, so a 200 proves it is reachable
         code, _ = http.call("GET", "/api/2/connections", user=devops_user,
-                            password=devops_pass, mutating=False)
+                            password=devops_pass, mutating=False, retry=False)
         if code == 200:
             LOG.info("connectivity answered after %d attempt(s)", i)
             return True
@@ -538,7 +570,8 @@ def main(argv=None):
                         format="%(asctime)s %(levelname)-7s %(message)s",
                         datefmt="%H:%M:%S")
     o = load_opts(args)
-    http = Http(o.ditto_url, o.dry_run)
+    http = Http(o.ditto_url, o.dry_run,
+                retries=int(env("BOOTSTRAP_RETRIES", "5")))
 
     LOG.info("bootstrap starting: ditto=%s policy=%s connection=%s subject=%s",
              o.ditto_url, o.policy_id, o.connection_id, o.subject)

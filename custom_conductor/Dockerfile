@@ -15,6 +15,12 @@ FROM lucadagati/iotronic-conductor:latest
 
 COPY patched_files_iotronic /tmp/iotronic_patch
 
+# The API runs under Apache as user `iotronic`, not root. `cp -a` below keeps
+# the permissions the files have on the host, and an editor or tool that saves
+# a file as 0600 makes it unreadable to the API: every request then fails
+# with 500 (PermissionError on import). Normalise before copying.
+RUN chmod -R a+rX /tmp/iotronic_patch
+
 RUN set -eux; \
     PKG_DIRS=$(find / -xdev -type d -name iotronic 2>/dev/null); \
     echo "Candidate iotronic dirs found:"; \

@@ -296,6 +296,39 @@ webhook_policies = [
 ]
 
 
+automation_policies = [
+    policy.RuleDefault('iot:automation_rule:get',
+                       'rule:is_admin or rule:is_iot_member',
+                       description='List and read automation rules of '
+                                   'your project'),
+    policy.RuleDefault('iot:automation_rule:create',
+                       'rule:is_admin or rule:is_iot_member',
+                       description='Create automation rules. Each board, '
+                                   'plugin and action is also checked '
+                                   'against its own policy.'),
+    policy.RuleDefault('iot:automation_rule:update',
+                       'rule:is_admin or rule:is_iot_member',
+                       description='Edit, enable or disable automation '
+                                   'rules of your project'),
+    policy.RuleDefault('iot:automation_rule:delete',
+                       'rule:is_admin or rule:is_admin_iot_project '
+                       'or rule:is_manager_iot_project',
+                       description='Delete automation rules'),
+    policy.RuleDefault('iot:automation_rule:auto_high_risk',
+                       'rule:is_admin or rule:is_admin_iot_project',
+                       description='Set mode "auto" on a rule with a '
+                                   'high-risk action (plugin, reboot, '
+                                   'restart agent)'),
+    policy.RuleDefault('iot:automation_run:get',
+                       'rule:is_admin or rule:is_iot_member',
+                       description='Read runs and the approval queue'),
+    policy.RuleDefault('iot:automation_run:approve',
+                       'rule:is_admin or rule:is_admin_iot_project '
+                       'or rule:is_manager_iot_project',
+                       description='Approve or reject a run waiting for '
+                                   'confirmation'),
+]
+
 def list_policies():
     policies = (default_policies
                 + board_policies
@@ -313,6 +346,7 @@ def list_policies():
                 + metric_policies
                 + scheduled_action_policies
                 + webhook_policies
+                + automation_policies
                 )
     return policies
 

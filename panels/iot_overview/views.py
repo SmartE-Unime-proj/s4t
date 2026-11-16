@@ -353,6 +353,27 @@ def summarise(detail, limit=160):
     return text if len(text) <= limit else text[:limit - 1] + u"\u2026"
 
 
+def attribute_by_correlation(rows):
+    """Ditto's own record of a twin write says what changed but not who
+    asked ("unknown"). The write's other record (from s4t-twin-api: an
+    operator, or an automation rule) shares its correlation id. Show the
+    Ditto record under that actor too. Display only: the ledger is append
+    only and keeps both records exactly as received. Works within one page,
+    where the two records sit next to each other."""
+    known = {}
+    for e in rows:
+        cid = e.get("correlation_id")
+        if cid and e.get("actor") not in (None, "", "unknown"):
+            known.setdefault(cid, (e.get("actor"), e.get("operator")))
+    for e in rows:
+        cid = e.get("correlation_id")
+        if e.get("actor") == "unknown" and cid in known:
+            e["actor"], who = known[cid]
+            e["operator"] = e.get("operator") or who
+            e["attributed"] = True
+    return rows
+
+
 @require_GET
 def board_activity(request, uuid):
     """One page of a board's audit records, searched and filtered on the
@@ -415,6 +436,7 @@ def board_activity(request, uuid):
             "source": e.get("source"),
             "correlation_id": e.get("correlation_id"),
         })
+    attribute_by_correlation(out)
     return JsonResponse({"events": out,
                          "has_more": bool(data.get("has_more")),
                          "next_before": data.get("next_before"),

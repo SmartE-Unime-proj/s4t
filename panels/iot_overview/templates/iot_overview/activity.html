@@ -234,7 +234,8 @@
             tr += '<tr class="al-more"><td colspan="5"><dl>' +
               '<dt>Time (UTC)</dt><dd class="al-mono">' + esc(e.timestamp) + '</dd>' +
               '<dt>Sequence</dt><dd class="al-mono">#' + esc(e.sequence) + '</dd>' +
-              '<dt>Actor</dt><dd>' + esc(e.actor || "-") + (e.operator ? " &middot; " + esc(e.operator) : "") + '</dd>' +
+              '<dt>Actor</dt><dd>' + esc(e.actor || "-") + (e.operator ? " &middot; " + esc(e.operator) : "") +
+                (e.attributed ? ' <span class="al-sub">(Ditto&rsquo;s record of the same write, matched by correlation id)</span>' : "") + '</dd>' +
               '<dt>Source</dt><dd>' + esc(e.source || "-") + '</dd>' +
               (e.target ? '<dt>Target</dt><dd class="al-mono">' + esc(e.target) + '</dd>' : "") +
               (e.correlation_id ? '<dt>Correlation id</dt><dd class="al-mono">' + esc(e.correlation_id) +

@@ -155,6 +155,7 @@
   .dc-z-warn { color:var(--warn); } .dc-z-bad { color:var(--bad); }
 
   .dc-tele > div > span { display:block; font-size:11px; color:var(--sub); }
+  .dc-tele a.dc-auto { display:block; font-size:11px; margin-top:2px; }
 
   /* ---- commands ----------------------------------------------------------- */
   .dc-cmds { display:flex; gap:0; }
@@ -735,7 +736,9 @@
       h += '<div class="dc-tele">' + tele.map(function (k) {
         var z = zone(k, rp[k]);
         return '<div><span>' + esc(label(k)) + '</span><b class="dc-mono' + (z ? " " + z[0] : "") + '">' +
-          esc(fmtNum(rp[k])) + unitOf(k) + (z ? ' <small>' + esc(z[1]) + '</small>' : "") + '</b></div>';
+          esc(fmtNum(rp[k])) + unitOf(k) + (z ? ' <small>' + esc(z[1]) + '</small>' : "") + '</b>' +
+          (typeof rp[k] === "number" ? '<a class="dc-auto" href="../iot_automation/new/?board=' + encodeURIComponent(sel) + '&amp;property=' +
+            encodeURIComponent(k) + '" title="Create an automated action on ' + esc(label(k)) + '">Automate&hellip;</a>' : "") + '</div>';
       }).join("") + '</div>';
     }
     // An alarm or an interlock comes FIRST: it is the one thing on this card

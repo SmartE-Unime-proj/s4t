@@ -78,7 +78,12 @@ LOG = logging.getLogger(__name__)
 # iotronic.common.states.ONLINE / OFFLINE.)
 EVENT_ONLINE = 'board.online'
 EVENT_OFFLINE = 'board.offline'
-EVENTS = (EVENT_ONLINE, EVENT_OFFLINE)
+# Sent by automated actions (a rule's "notify" action); see
+# iotronic.conductor.automation.
+EVENT_AUTOMATION_FIRED = 'automation.fired'
+EVENT_AUTOMATION_CLEARED = 'automation.cleared'
+EVENTS = (EVENT_ONLINE, EVENT_OFFLINE, EVENT_AUTOMATION_FIRED,
+          EVENT_AUTOMATION_CLEARED)
 STATUS_TO_EVENT = {'online': EVENT_ONLINE, 'offline': EVENT_OFFLINE}
 
 MAX_URL_LENGTH = 2048

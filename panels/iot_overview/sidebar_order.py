@@ -11,7 +11,7 @@
 # under the License.
 
 """
-Puts Overview FIRST in the IoT sidebar.
+Puts Overview FIRST in the IoT sidebar, and Automated Actions second.
 
 WHY THIS MODULE EXISTS
 ----------------------
@@ -53,6 +53,10 @@ def _move_overview_first():
             return
         group.panels.remove("iot_overview")
         group.panels.insert(0, "iot_overview")
+        # Automated Actions, when installed, comes right after Overview.
+        if "iot_automation" in group.panels:
+            group.panels.remove("iot_automation")
+            group.panels.insert(1, "iot_automation")
     except Exception as exc:
         LOG.warning("sidebar_order: could not reorder the IoT sidebar: %s", exc)
 

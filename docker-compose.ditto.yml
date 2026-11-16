@@ -368,6 +368,10 @@ services:
       # before _6010_iot_boards_panel.py. Horizon builds the sidebar in the
       # order it processes these files, so the number IS the position.
       - ./panels/_6005_iot_overview_panel.py:/usr/share/openstack-dashboard/openstack_dashboard/enabled/_6005_iot_overview_panel.py:ro
+      # Automated Actions page, right after Overview (order set by
+      # iot_overview/sidebar_order.py). Its code is in the iot_overview
+      # package mounted above; this only adds the sidebar entry.
+      - ./panels/_6006_iot_automation_panel.py:/usr/share/openstack-dashboard/openstack_dashboard/enabled/_6006_iot_automation_panel.py:ro
       # Phase 1: the Overview panel above is also where operators act on a
       # machine (device actions and twin actions). There is no separate
       # Device Control panel any more.

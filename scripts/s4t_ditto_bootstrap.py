@@ -387,6 +387,9 @@ def events_connection_body(opts):
             "topics": [
                 "_/_/things/twin/events"
                 "?extraFields=attributes/boardName,attributes/pipeline,"
+                # the machine profile, for automation rules that select
+                # machines by profile (iotronic conductor automation)
+                "attributes/machine/profile,"
                 "features/telemetry/properties"
             ],
             "authorizationContext": [opts.subject],

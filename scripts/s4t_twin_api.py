@@ -252,7 +252,7 @@ def property_status(desired, reported, set_at, now, timeout):
 
 
 def build_twin_record(user, project, board_uuid, machine_name, verb, detail,
-                      status, correlation_id):
+                      status, correlation_id, automation=None):
     """One operator write -> one audit record, minus the sequence.
 
     `machine_action` is `desired.set` or `desired.clear`, with actor `human`.
@@ -268,14 +268,19 @@ def build_twin_record(user, project, board_uuid, machine_name, verb, detail,
         "operator_name": user,
         "machine_name": machine_name or board_uuid,
         "machine_action": action,
-        "actor": {"type": "human", "id": None, "name": user, "project": project},
+        "actor": ({"type": "automation", "id": automation.get("run"),
+                   "name": automation.get("rule"), "project": project,
+                   "via": user}
+                  if automation else
+                  {"type": "human", "id": None, "name": user,
+                   "project": project}),
         "machine": {"id": board_uuid, "name": machine_name or board_uuid,
                     "namespace": None},
         "action": {"verb": verb,
                    "target": "/features/%s/desiredProperties" % FEATURE,
                    "detail": detail, "outcome": outcome,
                    "status_code": int(status)},
-        "source": "horizon",
+        "source": "automation" if automation else "horizon",
         "twin_revision": None,
         "correlation_id": correlation_id,
     }
@@ -454,6 +459,7 @@ class TwinApi:
             "uuid": board,
             "name": attrs.get("boardName"),
             "board_type": attrs.get("boardType"),
+            "profile": profile_of(attrs),
             "revision": thing.get("_revision"),
             "reported": tele.get("properties") or {},
             "desired": tele.get("desiredProperties") or {},
@@ -483,6 +489,15 @@ class TwinApi:
         except Exception:
             return web.json_response({"error": "body must be JSON"}, status=400)
         props = (body or {}).get("properties") if isinstance(body, dict) else None
+        # Set by the conductor when a rule makes the change, so the audit
+        # log says "automation, rule X" instead of "a human". The validated
+        # Keystone user is still recorded (actor.via, operator_name).
+        automation = None
+        if request.headers.get("X-S4T-Automation-Rule"):
+            automation = {
+                "rule": request.headers.get("X-S4T-Automation-Rule")[:200],
+                "run": (request.headers.get("X-S4T-Automation-Run") or "")[:64]
+                or None}
 
         try:
             code, thing = await self.get_thing(board)
@@ -503,7 +518,7 @@ class TwinApi:
                 "set", {"properties": json_safe(props) if isinstance(props, dict)
                         else None,
                         "refused": errors},
-                422, str(uuid.uuid4())))
+                422, str(uuid.uuid4()), automation))
             return web.json_response({"error": "refused", "details": errors},
                                      status=422)
 
@@ -540,8 +555,9 @@ class TwinApi:
                 self.set_at[(board, p)] = now
         await self.record(build_twin_record(
             ident["user"], ident["project"], board, attrs.get("boardName"), "set",
-            {"properties": clean}, status, cid))
-        LOG.info("desired.set %s %s by %s -> %s", board, clean, ident["user"], status)
+            {"properties": clean}, status, cid, automation))
+        LOG.info("desired.set %s %s by %s%s -> %s", board, clean, ident["user"],
+                 " (rule %s)" % automation["rule"] if automation else "", status)
         if not ok:
             return web.json_response(
                 {"error": "twin layer refused the change (%s)" % status,

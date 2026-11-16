@@ -130,6 +130,25 @@ class ConductorManager(object):
             target=self._webhook_watcher.run, daemon=True)
         self._webhook_thread.start()
 
+        # Automated actions (/v1/automation-rules): rules that react to
+        # digital-twin changes the moment they happen. Event driven, see
+        # iotronic.conductor.automation.service. A failure here must never
+        # stop the conductor itself.
+        self._automation = None
+        try:
+            from iotronic.conductor.automation import service as automation
+            self._automation = automation.AutomationService(
+                self.dbapi, self.endpoint)
+            self._automation.start()
+            # Board online/offline triggers: listen to the transitions the
+            # webhook watcher already detects (no second poll).
+            self._automation.attach_status_watcher(self._webhook_watcher)
+        except Exception:
+            LOG.exception("Automated actions failed to start; the conductor "
+                          "continues without them")
+            print("[automation] FAILED TO START -- see "
+                  "iotronic-conductor.log", flush=True)
+
         while True:
             time.sleep(1)
 
@@ -216,6 +235,8 @@ class ConductorManager(object):
             self._scheduler_stop.set()
         if getattr(self, '_webhook_watcher', None) is not None:
             self._webhook_watcher.stop()
+        if getattr(self, '_automation', None) is not None:
+            self._automation.stop()
         self.server.stop()
         self.server.wait()
         self.del_host()

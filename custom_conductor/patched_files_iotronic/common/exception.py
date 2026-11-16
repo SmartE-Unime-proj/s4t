@@ -713,3 +713,23 @@ class InvalidWebhookEvent(Invalid):
 
 class InvalidWebhookTarget(Invalid):
     message = _("Invalid webhook target_url: %(reason)s.")
+
+
+# ---------------------------------------------------------------------
+# Automated actions
+# ---------------------------------------------------------------------
+
+class AutomationRuleNotFound(NotFound):
+    message = _("Automation rule %(rule)s could not be found.")
+
+
+class AutomationRunNotFound(NotFound):
+    message = _("Automation run %(run)s could not be found.")
+
+
+class InvalidAutomationRule(Invalid):
+    message = _("Invalid automation rule: %(reason)s")
+
+
+class AutomationRunNotAwaiting(Conflict):
+    message = _("Run %(run)s is %(status)s, not waiting for approval.")

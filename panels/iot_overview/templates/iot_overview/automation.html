@@ -1,0 +1,1267 @@
+{% extends 'base.html' %}
+{% load i18n %}
+
+{% comment %}
+  Automated Actions: rules that act on machines when a twin value crosses a
+  threshold, the queue of runs waiting for an operator, and every run's
+  result. Design: docs/Automated_Actions.md, section 12.
+
+  Same constraints as the Overview: Horizon's Bootstrap 3 plus one inline
+  style block, no new static files, every request same origin with Django's
+  CSRF token. The conductor re-checks everything this page lets you do.
+{% endcomment %}
+
+{% block title %}{% trans "Automated Actions" %}{% endblock %}
+
+{% block page_header %}
+  <hr class="header_rule">
+  <h1>{% trans "Automated Actions" %}</h1>
+{% endblock page_header %}
+
+{% block main %}
+<style>
+  .aa { --ink:#222; --sub:#6b6b6b; --line:#dcdcdc; --soft:#f5f5f5;
+        --ok:#2e6b30; --warn:#8a5a00; --warnbg:#fcf3df; --bad:#a3302b;
+        --badbg:#f9e3e1; --sel:#e8f0f8; --selline:#2a6496; color:var(--ink); }
+  .aa * { box-sizing:border-box; }
+  .aa-mono { font-family:Menlo, Consolas, monospace; font-size:12px; }
+  .aa-sub { color:var(--sub); }
+  .aa-strip { display:flex; flex-wrap:wrap; gap:24px; align-items:center; border:1px solid var(--line);
+              background:#fff; padding:8px 14px; margin-bottom:14px; font-size:13px; }
+  .aa-strip b { font-size:16px; margin-right:4px; }
+  .aa-strip .r { margin-left:auto; }
+  .aa-card { border:1px solid var(--line); background:#fff; margin-bottom:14px; }
+  .aa-card > h4 { margin:0; padding:10px 14px; font-size:14px; font-weight:600; border-bottom:1px solid var(--line);
+                  background:var(--soft); display:flex; align-items:center; gap:8px; }
+  .aa-card > h4 small { font-weight:400; color:var(--sub); }
+  .aa-card > h4 .r { margin-left:auto; font-weight:400; font-size:12px; }
+  .aa-body { padding:12px 14px; }
+  .aa-banner { padding:9px 14px; margin-bottom:14px; border:1px solid var(--warn); background:var(--warnbg);
+               color:#5a3c00; font-size:13px; }
+  .aa-banner.bad { border-color:var(--bad); background:var(--badbg); color:#6b1e1a; }
+  .aa-empty { color:var(--sub); padding:6px 0; }
+  .aa-tbl { width:100%; font-size:13px; }
+  .aa-tbl th { font-size:11px; text-transform:uppercase; letter-spacing:.04em; color:var(--sub); font-weight:600;
+               padding:6px 10px 6px 0; border-bottom:1px solid var(--line); text-align:left; }
+  .aa-tbl td { padding:8px 10px 8px 0; border-bottom:1px solid #eee; vertical-align:top; }
+  .aa-tbl tr.pick { cursor:pointer; }
+  .aa-tbl tr.pick:hover td { background:#fafafa; }
+  .aa-tbl tr.sel td { background:var(--sel); }
+  .aa-tbl tr.sel td:first-child { box-shadow:inset 3px 0 0 var(--selline); padding-left:8px; }
+  .aa-chip { display:inline-block; font-size:11px; padding:0 6px; border:1px solid var(--line); border-radius:2px;
+             color:var(--sub); white-space:nowrap; }
+  .aa-chip.confirm { border-color:var(--warn); color:var(--warn); }
+  .aa-chip.high { border-color:var(--bad); color:var(--bad); }
+  .aa-st { font-size:12px; white-space:nowrap; }
+  .aa-st.ok { color:var(--ok); } .aa-st.bad { color:var(--bad); font-weight:600; }
+  .aa-st.wait { color:var(--warn); } .aa-st.off { color:var(--sub); }
+  .aa-req { border:1px solid var(--warn); background:var(--warnbg); padding:10px 12px; margin-bottom:10px; }
+  .aa-req .why { margin:4px 0; }
+  .aa-req ul { margin:4px 0 8px 18px; padding:0; }
+  .aa-req .f { display:flex; gap:8px; align-items:center; }
+  .aa-req .f .exp { margin-left:auto; font-size:12px; color:var(--sub); }
+  .aa-facts { display:grid; grid-template-columns: 160px 1fr; gap:6px 14px; font-size:13px; margin:6px 0 12px; }
+  .aa-facts .k { color:var(--sub); font-size:12px; }
+  .aa-test { margin:10px 0; padding:10px 12px; background:#f3f7fb; border:1px solid #c9d9ea; font-size:13px; }
+  .aa-link { border:0; background:none; padding:0; color:#2a6496; font-size:12px; }
+  .aa-link:hover { text-decoration:underline; }
+  .aa-results { margin:4px 0 0; padding:0; list-style:none; font-size:12px; }
+  .aa-results li { padding:2px 0; }
+  /* form */
+  .aa-backdrop { position:fixed; top:0; left:0; right:0; bottom:0; background:rgba(0,0,0,.45); z-index:1060; }
+  .aa-modal { position:fixed; top:0; left:0; right:0; bottom:0; z-index:1070; overflow-y:auto; }
+  .aa-dialog { max-width:820px; margin:50px auto; background:#fff; border-radius:4px; box-shadow:0 5px 20px rgba(0,0,0,.3); }
+  .aa-dialog.small { max-width:480px; margin-top:120px; }
+  .aa-dialog .h { padding:14px 18px; border-bottom:1px solid #e5e5e5; }
+  .aa-dialog .h h4 { margin:0; }
+  .aa-dialog .b { padding:14px 18px; font-size:13px; }
+  .aa-dialog .f { padding:10px 18px; border-top:1px solid #e5e5e5; display:flex; gap:6px; align-items:center; }
+  .aa-dialog .f .sp { flex:1; }
+  .aa-steps { display:flex; border-bottom:1px solid var(--line); }
+  .aa-steps div { flex:1; padding:8px 12px; font-size:12px; color:var(--sub); border-bottom:3px solid transparent; }
+  .aa-steps div.on { color:var(--ink); font-weight:600; border-bottom-color:var(--selline); }
+  .aa-steps div.done { color:var(--ok); }
+  .aa-boards { max-height:280px; overflow-y:auto; border:1px solid var(--line); }
+  .aa-boards label { display:flex; gap:8px; align-items:center; padding:6px 10px; border-bottom:1px solid #f0f0f0;
+                     font-weight:400; margin:0; }
+  .aa-row { display:flex; gap:10px; flex-wrap:wrap; align-items:flex-end; margin-bottom:10px; }
+  .aa-row > div { display:flex; flex-direction:column; }
+  .aa-row label { font-size:12px; color:var(--sub); font-weight:400; margin-bottom:2px; }
+  .aa-row .form-control { height:30px; padding:4px 8px; font-size:13px; }
+  .aa-act { border:1px solid var(--line); padding:10px 12px; margin-bottom:8px; position:relative; }
+  .aa-act .x { position:absolute; right:8px; top:6px; }
+  .aa-errors { border:1px solid var(--bad); background:var(--badbg); color:#6b1e1a; padding:8px 12px; margin-bottom:10px; }
+  .aa-errors ul { margin:0 0 0 16px; padding:0; }
+  .aa-summary { background:#f3f7fb; border:1px solid #c9d9ea; padding:10px 12px; margin-top:10px; }
+  .aa-hint { font-size:12px; color:var(--sub); margin-top:2px; }
+  /* pages */
+  .aa-nav { display:flex; align-items:flex-end; gap:2px; border-bottom:1px solid var(--line); margin-bottom:14px; }
+  .aa-nav a.tab { padding:8px 14px; font-size:13px; color:var(--sub); border:1px solid transparent; border-bottom:0;
+                  margin-bottom:-1px; text-decoration:none; }
+  .aa-nav a.tab:hover { color:var(--ink); background:var(--soft); }
+  .aa-nav a.tab.on { color:var(--ink); font-weight:600; background:#fff; border-color:var(--line); }
+  .aa-nav .n { display:inline-block; min-width:18px; padding:0 5px; margin-left:4px; border-radius:9px; font-size:11px;
+               text-align:center; background:#eee; color:var(--sub); font-weight:600; }
+  .aa-nav .n.hot { background:var(--warn); color:#fff; }
+  .aa-nav .r { margin-left:auto; display:flex; gap:10px; align-items:center; padding-bottom:6px; }
+  .aa-live { font-size:12px; color:var(--sub); white-space:nowrap; }
+  .aa-live i { display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--ok); margin-right:5px; }
+  .aa-live.paused i { background:#bbb; }
+  .aa-crumb { font-size:12px; margin-bottom:8px; }
+  .aa-head { display:flex; gap:12px; align-items:center; flex-wrap:wrap; padding:12px 14px; border-bottom:1px solid var(--line); }
+  .aa-head h3 { margin:0; font-size:20px; }
+  .aa-head .r { margin-left:auto; display:flex; gap:6px; align-items:center; }
+  .aa-tools { background:var(--soft); border-bottom:1px solid var(--line); padding:10px 14px;
+              display:flex; flex-wrap:wrap; gap:6px 8px; align-items:center; }
+  .aa-tools input[type=search] { flex:1 1 240px; min-width:180px; height:30px; }
+  .aa-tools select { width:auto; flex:0 0 auto; height:30px; padding:4px 8px; font-size:13px; }
+  .aa-lstatus { display:flex; gap:12px; padding:8px 14px; font-size:12px; border-bottom:1px solid #eee; }
+  .aa-log { width:100%; font-size:12px; }
+  .aa-log th { font-size:11px; text-transform:uppercase; letter-spacing:.04em; color:var(--sub); font-weight:600;
+               padding:7px 10px; border-bottom:1px solid var(--line); text-align:left; }
+  .aa-log td { padding:7px 10px; border-bottom:1px solid #f0f0f0; vertical-align:top; }
+  .aa-log tr.row { cursor:pointer; }
+  .aa-log tr.row:hover td { background:#fafafa; }
+  .aa-log tr.open td { background:#f3f7fb; }
+  .aa-log tr.fresh td { animation: aaflash 2.5s ease-out; }
+  @keyframes aaflash { from { background:#e8f0f8; } to { background:transparent; } }
+  .aa-log .more td { background:#fbfbfb; padding:10px 14px 14px; }
+  .aa-log .more dl { display:grid; grid-template-columns:150px 1fr; gap:4px 12px; margin:0 0 8px; }
+  .aa-log .more dt { color:var(--sub); font-weight:400; } .aa-log .more dd { margin:0; word-break:break-word; }
+  .aa-foot { display:flex; gap:12px; align-items:center; padding:10px 14px; font-size:12px; }
+  .aa-foot .btn { margin-left:auto; }
+  .aa-form > .h { padding:12px 16px; border-bottom:1px solid var(--line); display:flex; align-items:center; }
+  .aa-form > .h h4 { margin:0; font-size:16px; }
+  .aa-form > .b { padding:14px 16px; font-size:13px; }
+  .aa-form > .f { padding:10px 16px; border-top:1px solid var(--line); display:flex; gap:6px; align-items:center;
+                  position:sticky; bottom:0; background:#fff; }
+  .aa-form > .f .sp { flex:1; }
+</style>
+
+<div class="aa" id="aa">
+  <div class="aa-nav" id="aa-nav"></div>
+  <div id="aa-banner"></div>
+  <div id="aa-page"><div class="aa-empty">{% trans "Loading…" %}</div></div>
+  <div id="aa-modal-host"></div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+  var CFG = {{ config_json|safe }};
+  var CSRF = "{{ csrf_token }}";
+  var PAGE = CFG.page || "rules";
+  var BASE = CFG.base || "./";
+  var API = BASE + "api/";
+  var REFRESH_MS = 5000;
+  var URL_API = window.URL;   // kept: the page links below use the name URL
+  var URL = {rules: BASE, queue: BASE + "queue/", create: BASE + "new/",
+             rule: function (u) { return BASE + u + "/"; },
+             edit: function (u) { return BASE + u + "/edit/"; }};
+
+  var RISK = {"notify": "low", "twin_desired": "low", "board_action:DevicePing": "low",
+              "board_action:DeviceEcho": "low", "board_action:DeviceRestartLR": "high",
+              "board_action:DeviceReboot": "high", "plugin:PluginStart": "high",
+              "plugin:PluginCall": "high", "plugin:PluginStop": "medium",
+              "service:ServiceEnable": "high", "service:ServiceDisable": "low", "service:ServiceRestore": "medium",
+              "webservice:enable": "high", "webservice:create": "high", "webservice:disable": "medium"};
+  var SERVICE_ACTIONS = [["ServiceEnable", "Open (expose through the tunnel)"], ["ServiceDisable", "Close"], ["ServiceRestore", "Restore after a reconnect"]];
+  var WEBSERVICE_ACTIONS = [["create", "Publish a port as a webservice"], ["enable", "Enable webservices (HTTPS)"], ["disable", "Disable webservices"]];
+  var EVENT_WORDS = {"board.offline": "goes offline", "board.online": "comes back online"};
+  var OPS = [">", ">=", "<", "<=", "==", "!="];
+  var OP_WORDS = {">": "above", ">=": "at or above", "<": "below", "<=": "at or below", "==": "equal to", "!=": "not equal to"};
+  var BOARD_ACTIONS = [["DevicePing", "Ping (check the agent answers)"], ["DeviceEcho", "Echo a message"],
+                       ["DeviceRestartLR", "Restart the agent"], ["DeviceReboot", "Reboot the device"]];
+  var PLUGIN_ACTIONS = [["PluginStart", "Start"], ["PluginCall", "Call once"], ["PluginStop", "Stop"]];
+  var STATUS = {"awaiting_approval": ["Waiting", "wait"], "approved": ["Approved", "wait"], "running": ["Running", "wait"],
+                "succeeded": ["Succeeded", "ok"], "partial": ["Partly failed", "bad"], "failed": ["Failed", "bad"],
+                "rejected": ["Rejected", "off"], "expired": ["Expired", "off"], "cancelled": ["Withdrawn", "off"]};
+
+  var catalog = {boards: [], plugins: []};
+  var rules = [], queue = [], testResult = null, lastError = null;
+
+  function $(id) { return document.getElementById(id); }
+  function parseQuery() {
+    var q = {};
+    (location.search || "").replace(/^\?/, "").split("&").forEach(function (kv) {
+      var p = kv.split("=");
+      if (p[0]) { try { q[decodeURIComponent(p[0])] = decodeURIComponent((p[1] || "").replace(/\+/g, " ")); } catch (e) { /* ignore a bad pair */ } }
+    });
+    return q;
+  }
+  function esc(s) {
+    return String(s === null || s === undefined ? "" : s).replace(/[&<>"']/g, function (c) {
+      return {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c];
+    });
+  }
+  function call(method, url, body) {
+    var opt = {method: method, credentials: "same-origin",
+               headers: {"X-CSRFToken": CSRF, "Content-Type": "application/json",
+                         "X-Requested-With": "XMLHttpRequest"}};
+    if (body !== undefined) { opt.body = JSON.stringify(body); }
+    return fetch(url, opt).then(function (r) {
+      return r.text().then(function (t) {
+        var d; try { d = JSON.parse(t); } catch (e) { d = {error: t.slice(0, 200)}; }
+        return {status: r.status, ok: r.ok, data: d || {}};
+      });
+    }, function (e) { return {status: 0, ok: false, data: {error: String(e)}}; });
+  }
+  function boardName(u) {
+    for (var i = 0; i < catalog.boards.length; i++) { if (catalog.boards[i].uuid === u) { return catalog.boards[i].name; } }
+    return u ? u.slice(0, 8) + "…" : "";
+  }
+  function pluginName(u) {
+    for (var i = 0; i < catalog.plugins.length; i++) { if (catalog.plugins[i].uuid === u) { return catalog.plugins[i].name; } }
+    return u;
+  }
+  function names(list) { return (list || []).map(boardName).join(", "); }
+  function fleetName(u) {
+    for (var i = 0; i < (catalog.fleets || []).length; i++) { if (catalog.fleets[i].uuid === u || catalog.fleets[i].name === u) { return catalog.fleets[i].name; } }
+    return u;
+  }
+  function serviceName(u) {
+    for (var i = 0; i < (catalog.services || []).length; i++) { if (catalog.services[i].uuid === u || catalog.services[i].name === u) { return catalog.services[i].name; } }
+    return u;
+  }
+  function isGroup(spec) { return !!spec && typeof spec === "object" && ("fleet" in spec || "profile" in spec || "board_type" in spec); }
+  function describeSelector(spec) {
+    if (!spec || spec === "source") { return "the machine that fired"; }
+    var parts = [];
+    if (spec.boards) { parts.push(names(spec.boards)); }
+    if (spec.fleet) { parts.push("fleet " + fleetName(spec.fleet)); }
+    if (spec.profile) { parts.push("profile " + spec.profile); }
+    if (spec.board_type) { parts.push("type " + spec.board_type); }
+    return (isGroup(spec) ? "every machine of " : "") + parts.join(" · ");
+  }
+  // Client-side preview of a group; the conductor resolves it again at run time.
+  function matchBoards(spec) {
+    return catalog.boards.filter(function (b) {
+      if (spec.boards && spec.boards.indexOf(b.uuid) < 0) { return false; }
+      if (spec.fleet && b.fleet !== spec.fleet) { return false; }
+      if (spec.profile && b.profile !== spec.profile) { return false; }
+      if (spec.board_type && b.type !== spec.board_type) { return false; }
+      return true;
+    }).map(function (b) { return b.uuid; });
+  }
+  function distinct(field) {
+    var seen = {}; catalog.boards.forEach(function (b) { if (b[field]) { seen[b[field]] = true; } });
+    return Object.keys(seen).sort();
+  }
+  function actionRisk(a) {
+    return RISK[a.type + (["plugin", "board_action", "service", "webservice"].indexOf(a.type) >= 0 ? ":" + a.action : "")] || "high";
+  }
+  function ruleRisk(r) {
+    var order = {low: 0, medium: 1, high: 2}, best = "low";
+    (r.actions || []).concat(r.on_clear || []).forEach(function (a) {
+      var k = actionRisk(a); if (order[k] > order[best]) { best = k; }
+    });
+    return best;
+  }
+  function fmtVal(v) { return typeof v === "string" ? '"' + v + '"' : String(v); }
+  // Rules saved by the first version keep one condition at the top level.
+  function condsOf(t) {
+    if (!t) { return []; }
+    if (t.conditions && t.conditions.length) { return t.conditions; }
+    return [{property: t.property, op: t.op, value: t.value, clear_value: t.clear_value}];
+  }
+  function describeCond(c) {
+    var s = c.property + " " + c.op + " " + fmtVal(c.value);
+    if (c.clear_value !== null && c.clear_value !== undefined) { s += " (re-arms past " + c.clear_value + ")"; }
+    return s;
+  }
+  function describeTrigger(t) {
+    if (!t) { return ""; }
+    if (t.type === "event") { return "board " + (EVENT_WORDS[t.event] || t.event) + (t.for_seconds ? " · for " + t.for_seconds + " s" : ""); }
+    var s = condsOf(t).map(describeCond).join(t.match === "any" ? " OR " : " AND ");
+    if (t.for_seconds) { s += " · for " + t.for_seconds + " s"; }
+    return s;
+  }
+  function describeTarget(a) { return "on " + describeSelector(a.target); }
+  function describeAction(a) {
+    var s;
+    if (a.type === "twin_desired") {
+      s = "Set " + Object.keys(a.properties || {}).map(function (k) { return k + " = " + fmtVal(a.properties[k]); }).join(", ");
+    } else if (a.type === "plugin") {
+      s = "Plugin " + pluginName(a.plugin) + ": " + a.action + (a.inject_if_missing ? " (inject if missing)" : "");
+    } else if (a.type === "board_action") {
+      s = a.action;
+    } else if (a.type === "notify") {
+      s = "Notify " + (a.event || "automation.fired");
+    } else if (a.type === "service") {
+      s = a.action + " " + serviceName(a.service);
+    } else if (a.type === "webservice") {
+      s = a.action === "create" ? "Publish port " + a.port + " as webservice " + a.name : "Webservices: " + a.action;
+    } else { s = a.type; }
+    return s + " " + describeTarget(a);
+  }
+  function statusChip(st) {
+    var m = STATUS[st] || [st, "off"];
+    return '<span class="aa-st ' + m[1] + '">' + esc(m[0]) + '</span>';
+  }
+  function when(iso) {
+    if (!iso) { return ""; }
+    var d = new Date(iso);
+    return isNaN(d) ? iso : d.toLocaleString();
+  }
+  function secondsLeft(iso) {
+    var d = new Date(iso); if (isNaN(d)) { return null; }
+    return Math.max(0, Math.round((d - new Date()) / 1000));
+  }
+
+  // ---------------------------------------------------------------- load
+  function loadCatalog() {
+    return call("GET", API + "catalog/").then(function (r) {
+      if (r.ok) { catalog = r.data; }
+    });
+  }
+  function loadRules() {
+    return call("GET", API + "rules/").then(function (r) {
+      if (r.ok) { rules = r.data.rules || []; } else { lastError = r.data.error || "rules unavailable"; }
+    });
+  }
+  function loadQueue() {
+    return call("GET", API + "runs/?status=awaiting_approval").then(function (r) {
+      if (r.ok) { queue = r.data.runs || []; } else { lastError = lastError || r.data.error || "queue unavailable"; }
+    });
+  }
+
+  // The pages re-read the conductor every REFRESH_MS so a request that
+  // arrives, a run that finishes or a rule another operator changed shows
+  // up without reloading. The rules themselves are event driven: this only
+  // refreshes what the page shows. Paused while the tab is hidden, while
+  // older log pages are open, and on the form.
+  var live = {paused: false, at: null};
+  function refresh() {
+    lastError = null;
+    var jobs = [loadQueue()];
+    if (PAGE === "rules" || PAGE === "rule") { jobs.push(loadRules()); }
+    if (PAGE === "queue") { jobs.push(loadDecided()); }
+    if (PAGE === "rule" && !LOG.older) { jobs.push(loadLog(true, true)); }
+    return Promise.all(jobs).then(function () {
+      live.at = new Date();
+      renderNav(); renderPage();
+    });
+  }
+  function tick() {
+    if (PAGE === "edit" || live.paused || document.hidden || LOG.older) { renderNav(); return; }
+    refresh();
+  }
+
+  // Fire -> done, measured by the conductor. The hold comes first; the wait
+  // includes the operator's decision for a rule that needs confirmation.
+  function msText(v) { return v < 1000 ? v + " ms" : (v / 1000).toFixed(1) + " s"; }
+  function timing(h) {
+    var t = (h.trigger || {}).timing;
+    if (!t || t.total_ms === null || t.total_ms === undefined) { return ""; }
+    var held = (h.trigger || {}).held_seconds;
+    return '<span title="held ' + esc(held || 0) + ' s before firing; wait ' + esc(msText(t.wait_ms)) + ', actions ' + esc(msText(t.exec_ms)) + '">' +
+      'done in <b>' + esc(msText(t.total_ms)) + '</b>' + (held ? '<br>after ' + esc(held) + ' s hold' : "") +
+      (t.wait_ms >= 2000 ? '<br>waited ' + esc(msText(t.wait_ms)) : "") + '</span>';
+  }
+
+  // -------------------------------------------------------------- nav
+  function renderNav() {
+    var tab = function (key, url, label, extra) {
+      var on = key === PAGE || (key === "rules" && (PAGE === "rule" || PAGE === "edit"));
+      return '<a class="tab' + (on ? " on" : "") + '" href="' + esc(url) + '">' + label + (extra || "") + '</a>';
+    };
+    var n = queue.length;
+    var liveTxt = PAGE === "edit" ? "" :
+      '<span class="aa-live' + (live.paused || document.hidden || LOG.older ? " paused" : "") + '" title="This page re-reads the conductor every ' +
+      (REFRESH_MS / 1000) + ' s so new requests and finished runs appear by themselves. The rules do not wait for this: they react to each change as it happens.">' +
+      '<i></i>' + (LOG.older ? "live updates off while older runs are shown" : (live.paused ? "paused" : "live")) +
+      (live.at && !LOG.older ? " &middot; updated " + esc(live.at.toLocaleTimeString()) : "") + '</span>' +
+      (LOG.older ? "" : '<button type="button" class="aa-link" id="aa-pause">' + (live.paused ? "resume" : "pause") + '</button>');
+    $("aa-nav").innerHTML =
+      tab("rules", URL.rules, "Rules", rules.length ? ' <span class="n">' + rules.length + '</span>' : "") +
+      tab("queue", URL.queue, "Waiting for confirmation", ' <span class="n' + (n ? " hot" : "") + '">' + n + '</span>') +
+      '<span class="r">' + liveTxt +
+      (PAGE !== "edit" ? '<a class="btn btn-primary btn-sm" href="' + esc(URL.create) + '" id="aa-new">+ Create rule</a>' : "") + '</span>';
+    $("aa-banner").innerHTML = lastError ? '<div class="aa-banner bad">' + esc(lastError) + '</div>' : "";
+  }
+
+  function renderPage() {
+    if (PAGE === "rules") { renderRulesPage(); }
+    else if (PAGE === "queue") { renderQueuePage(); }
+    else if (PAGE === "rule") { renderRulePage(); }
+  }
+
+  // ------------------------------------------------------- rules page
+  function renderRulesPage() {
+    var host = $("aa-page");
+    if (!host.querySelector("#aa-rules")) {
+      host.innerHTML = '<div class="aa-card"><h4>Rules <small>a rule watches machines and acts when its condition holds</small></h4>' +
+        '<div class="aa-body" id="aa-rules"></div></div>';
+    }
+    if (!rules.length) {
+      $("aa-rules").innerHTML = '<div class="aa-empty">No rule yet. <a href="' + esc(URL.create) + '">Create one</a> to act on machines automatically.</div>';
+      return;
+    }
+    $("aa-rules").innerHTML = '<table class="aa-tbl"><thead><tr><th>Rule</th><th>Watches</th><th>When</th><th>Does</th>' +
+      '<th>Mode</th><th>On</th></tr></thead><tbody>' +
+      rules.map(function (r) {
+        return '<tr class="pick" data-rule="' + esc(r.uuid) + '">' +
+          '<td><a href="' + esc(URL.rule(r.uuid)) + '"><strong>' + esc(r.name) + '</strong></a>' + (r.risk === "high" ? ' <span class="aa-chip high">high risk</span>' : "") +
+          (r.description ? '<div class="aa-sub" style="font-size:12px">' + esc(r.description) + '</div>' : "") + '</td>' +
+          '<td>' + esc(describeSelector(r.source)) + '</td>' +
+          '<td class="aa-mono">' + esc(describeTrigger(r.trigger)) + '</td>' +
+          '<td>' + (r.actions || []).map(function (a) { return esc(describeAction(a)); }).join("<br>") + '</td>' +
+          '<td>' + (r.mode === "confirm" ? '<span class="aa-chip confirm">Needs confirmation</span>' : '<span class="aa-chip">Auto</span>') + '</td>' +
+          '<td><input type="checkbox" data-toggle="' + esc(r.uuid) + '"' + (r.enabled ? " checked" : "") + ' title="Enable or disable"></td></tr>';
+      }).join("") + '</tbody></table>';
+  }
+
+  // ------------------------------------------------------- queue page
+  var decided = [];
+  function loadDecided() {
+    return call("GET", API + "runs/?decided=true&limit=25").then(function (r) {
+      decided = r.ok ? (r.data.runs || []) : [];
+    });
+  }
+  function whyText(t) {
+    return (t.conditions || [t]).map(function (c) {
+      if (c.property === "@status") { return 'the board was ' + esc(c.value); }
+      return esc(c.property) + ' was ' + esc(fmtVal(c.value)) + ' (' + esc(OP_WORDS[c.op] || c.op) + ' ' + esc(fmtVal(c.threshold)) + ')';
+    }).join(t.match === "any" ? " or " : " and ") + (t.held_seconds ? ', held ' + esc(t.held_seconds) + ' s' : "");
+  }
+  function requestCard(run) {
+    var t = run.trigger || {}, left = secondsLeft(run.expires_at);
+    var plan = (run.plan || []).map(function (p) {
+      var tg = p.targets.map(function (u) { return u === run.source_board_uuid ? boardName(u) + " (the machine that fired)" : boardName(u); });
+      return '<li>' + esc(p.summary) + ' on ' + esc(tg.join(", ")) +
+             (p.risk === "high" ? ' <span class="aa-chip high">high risk</span>' : "") + '</li>';
+    }).join("");
+    return '<div class="aa-req">' +
+      '<div><a href="' + esc(URL.rule(run.rule_uuid)) + '"><strong>' + esc(run.rule_name || "rule") + '</strong></a> on <strong>' + esc(boardName(run.source_board_uuid)) + '</strong>' +
+      (run.kind === "clear" ? ' <span class="aa-chip">undo after the condition cleared</span>' : "") +
+      ' <span class="aa-sub" style="font-size:12px">&middot; requested ' + esc(when(run.created_at)) + '</span></div>' +
+      '<div class="why aa-sub">Why: ' + whyText(t) + '.</div>' +
+      '<div>Will run:</div><ul>' + plan + '</ul>' +
+      '<div class="f">' +
+      (CFG.can_approve
+        ? '<button type="button" class="btn btn-primary btn-sm" data-approve="' + esc(run.uuid) + '">Approve</button>' +
+          '<button type="button" class="btn btn-default btn-sm" data-reject="' + esc(run.uuid) + '">Reject</button>'
+        : '<span class="aa-sub">An operator with an approver role must decide.</span>') +
+      '<span class="exp">' + (left === null ? "" : (left > 0 ? "expires in " + Math.floor(left / 60) + " min " + (left % 60) + " s" : "expiring")) + '</span>' +
+      '</div></div>';
+  }
+  function renderQueuePage() {
+    var host = $("aa-page");
+    if (!host.querySelector("#aa-queue")) {
+      host.innerHTML = '<div class="aa-card"><h4>Waiting for confirmation <small>runs of rules in "Needs confirmation" mode</small></h4>' +
+        '<div class="aa-body" id="aa-queue"></div></div>' +
+        '<div class="aa-card"><h4>Recently decided</h4><div class="aa-body" id="aa-decided"></div></div>';
+    }
+    $("aa-queue").innerHTML = queue.length ? queue.map(requestCard).join("") :
+      '<div class="aa-empty">Nothing is waiting. When a rule in "Needs confirmation" mode fires, its request appears here.</div>';
+    $("aa-decided").innerHTML = !decided.length ? '<div class="aa-empty">No decision yet.</div>' :
+      '<table class="aa-tbl"><thead><tr><th>Requested</th><th>Rule</th><th>Machine</th><th>Decision</th><th>By</th><th>Then</th></tr></thead><tbody>' +
+      decided.map(function (h) {
+        var dec = h.status === "rejected" ? "Rejected" : (h.status === "expired" ? "Expired (nobody answered)" :
+                  (h.status === "cancelled" ? "Withdrawn (condition cleared)" : "Approved"));
+        var then = ["rejected", "expired", "cancelled"].indexOf(h.status) >= 0 ? "" : statusChip(h.status) + ' <span class="aa-sub">' + timing(h) + '</span>';
+        return '<tr><td>' + esc(when(h.created_at)) + '</td><td><a href="' + esc(URL.rule(h.rule_uuid)) + '">' + esc(h.rule_name || "rule") + '</a></td>' +
+          '<td>' + esc(boardName(h.source_board_uuid)) + '</td><td>' + esc(dec) + '</td>' +
+          '<td>' + esc(h.decided_by || "") + (h.decided_at ? '<div class="aa-sub" style="font-size:11px">' + esc(when(h.decided_at)) + '</div>' : "") + '</td>' +
+          '<td>' + then + '</td></tr>';
+      }).join("") + '</tbody></table>';
+  }
+
+  // -------------------------------------------------------- rule page
+  var current = null;      // the rule shown on the rule page
+  var LOG = {f: {q: "", status: "", kind: "", board: "", since: ""}, rows: [], next: null, older: false,
+             open: {}, loading: false, error: null};
+  var SINCE = {"1h": 3600, "24h": 86400, "7d": 604800, "30d": 2592000};
+  var STATUS_FILTERS = [["", "Any result"], ["succeeded", "Succeeded"], ["partial,failed", "Failed or partly failed"],
+                        ["awaiting_approval", "Waiting for confirmation"], ["rejected,expired,cancelled", "Not run (rejected, expired, withdrawn)"]];
+
+  function readFiltersFromUrl() {
+    var q = parseQuery();
+    Object.keys(LOG.f).forEach(function (k) { LOG.f[k] = (q[k] || "").slice(0, 100); });
+  }
+  function writeFiltersToUrl() {
+    var parts = Object.keys(LOG.f).filter(function (k) { return LOG.f[k]; }).map(function (k) {
+      return encodeURIComponent(k) + "=" + encodeURIComponent(LOG.f[k]); });
+    if (window.history && window.history.replaceState) {
+      window.history.replaceState(null, "", location.pathname + (parts.length ? "?" + parts.join("&") : ""));
+    }
+  }
+  function logQuery(marker) {
+    var p = ["limit=50"], f = LOG.f;
+    if (f.q) { p.push("q=" + encodeURIComponent(f.q)); }
+    if (f.status) { p.push("status=" + encodeURIComponent(f.status)); }
+    if (f.kind) { p.push("kind=" + encodeURIComponent(f.kind)); }
+    if (f.board) { p.push("board=" + encodeURIComponent(f.board)); }
+    if (SINCE[f.since]) { p.push("since=" + SINCE[f.since]); }
+    if (marker) { p.push("marker=" + encodeURIComponent(marker)); }
+    return "?" + p.join("&");
+  }
+  // reset: first page again (a filter changed, or a live refresh)
+  function loadLog(reset, quiet) {
+    var marker = reset ? null : LOG.next;
+    var seq = (LOG.seq = (LOG.seq || 0) + 1);
+    if (!quiet) { LOG.loading = true; renderLogTable(); }
+    return call("GET", API + "rules/" + CFG.uuid + "/runs/" + logQuery(marker)).then(function (r) {
+      if (seq !== LOG.seq) { return; }
+      LOG.loading = false;
+      if (!r.ok) { LOG.error = r.data.error || "run log unavailable"; renderLogTable(); return; }
+      LOG.error = null;
+      var got = r.data.runs || [];
+      if (reset) {
+        var seen = {}; LOG.rows.forEach(function (x) { seen[x.uuid] = x.status; });
+        got.forEach(function (x) { x._fresh = LOG.rows.length > 0 && !(x.uuid in seen); });
+        LOG.rows = got; LOG.older = false;
+      } else {
+        LOG.rows = LOG.rows.concat(got); LOG.older = true;
+      }
+      LOG.next = r.data.next_marker || null;
+      renderLogTable(); renderNav();
+    });
+  }
+  function renderRulePage() {
+    var host = $("aa-page");
+    current = ruleByUuid(CFG.uuid);
+    if (!current) {
+      host.innerHTML = rules.length || lastError ? '<div class="aa-card"><div class="aa-body"><div class="aa-empty">This rule does not exist (or not in your project). ' +
+        '<a href="' + esc(URL.rules) + '">Back to the rules</a></div></div></div>' : "";
+      return;
+    }
+    if (!host.querySelector("#aa-def")) {
+      host.innerHTML = '<div class="aa-crumb"><a href="' + esc(URL.rules) + '">&larr; Rules</a></div>' +
+        '<div class="aa-card" id="aa-def"></div>' +
+        '<div class="aa-card" id="aa-logcard">' + logTools() +
+        '<div class="aa-lstatus" id="aa-lstatus"></div><div id="aa-logtable"></div>' +
+        '<div class="aa-foot" id="aa-logfoot"></div></div>';
+      bindLogTools();
+    }
+    renderDefinition();
+    renderLogTable();
+  }
+  function renderDefinition() {
+    var r = current, t = r.trigger || {};
+    var html = '<div class="aa-head"><div><h3>' + esc(r.name) + '</h3>' +
+      (r.description ? '<div class="aa-sub">' + esc(r.description) + '</div>' : "") + '</div>' +
+      '<div>' + (r.mode === "confirm" ? '<span class="aa-chip confirm">Needs confirmation</span>' : '<span class="aa-chip">Auto</span>') +
+      (r.risk === "high" ? ' <span class="aa-chip high">high risk</span>' : "") + '</div>' +
+      '<div class="r"><label style="font-weight:400;margin:0 8px 0 0;font-size:13px"><input type="checkbox" data-toggle="' + esc(r.uuid) + '"' +
+      (r.enabled ? " checked" : "") + '> enabled</label>' +
+      '<button type="button" class="btn btn-default btn-sm" data-test="1">Test on live data</button>' +
+      '<a class="btn btn-default btn-sm" href="' + esc(URL.edit(r.uuid)) + '">Edit</a>' +
+      '<button type="button" class="btn btn-danger btn-sm" data-delete="1">Delete</button></div></div>' +
+      '<div class="aa-body"><div class="aa-facts">' +
+      '<div class="k">Watches</div><div>' + esc(describeSelector(r.source)) + '</div>' +
+      '<div class="k">When</div><div class="aa-mono">' + esc(describeTrigger(t)) + '</div>' +
+      '<div class="k">Does</div><div>' + (r.actions || []).map(function (a) { return esc(describeAction(a)); }).join("<br>") + '</div>' +
+      '<div class="k">When it clears</div><div>' + ((r.on_clear || []).length ? r.on_clear.map(function (a) { return esc(describeAction(a)); }).join("<br>") : '<span class="aa-sub">nothing</span>') + '</div>' +
+      '<div class="k">Mode</div><div>' + (r.mode === "confirm" ? "Needs confirmation (a request expires after " + r.approval_timeout + " s)" : "Auto: runs immediately") + '</div>' +
+      '<div class="k">Flap protection</div><div>reacts again at once when a fixed problem comes back; pauses after 3 runs within ' + r.cooldown_seconds + ' s on one machine</div>' +
+      '</div>';
+    if (testResult && testResult.rule === r.uuid) {
+      html += '<div class="aa-test"><strong>Live test</strong> (nothing was run)' +
+        (testResult.error ? '<div class="aa-st bad">' + esc(testResult.error) + '</div>' :
+          '<table class="aa-tbl" style="margin-top:6px"><thead><tr><th>Machine</th><th>Value now</th><th>Condition</th><th>State</th></tr></thead><tbody>' +
+          (testResult.data.boards || []).map(function (b) {
+            var cond = b.error ? '<span class="aa-st bad">' + esc(b.error) + '</span>' :
+              (b.condition ? '<span class="aa-st wait">true: would start now</span>' : '<span class="aa-st ok">false</span>');
+            var vals = (b.conditions || []).map(function (c) {
+              return '<div><span class="aa-st ' + (c.result === true ? "wait" : (c.result === false ? "ok" : "bad")) + '">' +
+                (c.result === true ? "&#10003;" : (c.result === false ? "&#10007;" : "?")) + '</span> ' +
+                esc(c.property) + ' = ' + esc(c.value === undefined || c.value === null ? "not reported" : fmtVal(c.value)) + '</div>';
+            }).join("");
+            return '<tr><td>' + esc(b.name || boardName(b.uuid)) + '</td><td class="aa-mono">' + vals +
+              '</td><td>' + cond + '</td><td>' + esc(b.state) + '</td></tr>';
+          }).join("") + '</tbody></table>' +
+          (testResult.data.automation_enabled === false ? '<div class="aa-st bad">Automation is switched off on the conductor ([automation] enabled = false).</div>' : "")) +
+        '</div>';
+    }
+    html += '</div>';
+    $("aa-def").innerHTML = html;
+  }
+  function logTools() {
+    var sel = function (key, opts, label) {
+      return '<select class="form-control" data-lf="' + key + '" aria-label="' + label + '">' + opts.map(function (o) {
+        return '<option value="' + esc(o[0]) + '">' + esc(o[1]) + '</option>'; }).join("") + '</select>';
+    };
+    var machines = [["", "Any machine"]].concat(catalog.boards.map(function (b) { return [b.uuid, b.name]; }));
+    return '<h4 style="margin:0;padding:10px 14px;font-size:14px;font-weight:600;border-bottom:1px solid var(--line);background:var(--soft)">Run log</h4>' +
+      '<div class="aa-tools" role="search">' +
+      '<input type="search" class="form-control" data-lf="q" placeholder="Search results, who decided, run id  ( / )" aria-label="Search">' +
+      sel("status", STATUS_FILTERS, "Result") +
+      sel("kind", [["", "Fired and undone"], ["fire", "Fired"], ["clear", "Undone (when it cleared)"]], "Kind") +
+      sel("board", machines, "Machine") +
+      sel("since", [["", "Any time"], ["1h", "Last hour"], ["24h", "Last 24 hours"], ["7d", "Last 7 days"], ["30d", "Last 30 days"]], "Period") +
+      '<button type="button" class="aa-link" id="aa-lclear">Clear filters</button>' +
+      '<button type="button" class="aa-link" id="aa-lcsv" style="margin-left:auto">Export CSV</button></div>';
+  }
+  function bindLogTools() {
+    var timer = null;
+    Array.prototype.forEach.call(document.querySelectorAll("[data-lf]"), function (el) {
+      var k = el.getAttribute("data-lf");
+      el.value = LOG.f[k];
+      var apply = function () { LOG.f[k] = el.value.trim(); LOG.open = {}; writeFiltersToUrl(); loadLog(true); };
+      if (el.tagName === "INPUT") {
+        el.oninput = function () { clearTimeout(timer); timer = setTimeout(apply, 300); };
+      } else { el.onchange = apply; }
+    });
+    $("aa-lclear").onclick = function () {
+      Object.keys(LOG.f).forEach(function (k) { LOG.f[k] = ""; });
+      Array.prototype.forEach.call(document.querySelectorAll("[data-lf]"), function (el) { el.value = ""; });
+      LOG.open = {}; writeFiltersToUrl(); loadLog(true);
+    };
+    $("aa-lcsv").onclick = exportCsv;
+    document.addEventListener("keydown", function (ev) {
+      var q = document.querySelector('[data-lf="q"]');
+      if (ev.key === "/" && q && document.activeElement !== q && !/INPUT|SELECT|TEXTAREA/.test((document.activeElement || {}).tagName)) {
+        ev.preventDefault(); q.focus();
+      }
+    });
+  }
+  function filtered() { return Object.keys(LOG.f).some(function (k) { return LOG.f[k]; }); }
+  function renderLogTable() {
+    if (!$("aa-logtable")) { return; }
+    var rows = LOG.rows;
+    $("aa-lclear").style.visibility = filtered() ? "visible" : "hidden";
+    $("aa-lstatus").innerHTML = LOG.error ? '<span class="aa-st bad">' + esc(LOG.error) + '</span>' :
+      (LOG.loading ? '<span class="aa-sub">Loading…</span>' :
+       '<span class="aa-sub">' + rows.length + ' run(s)' + (LOG.next ? ' shown, older ones below' : "") + (filtered() ? ' matching the filters' : "") + '</span>');
+    if (!rows.length) {
+      $("aa-logtable").innerHTML = LOG.loading ? "" : '<div class="aa-empty" style="padding:20px 14px">' +
+        (filtered() ? 'No run matches these filters.' : 'This rule has not fired yet. Use "Test on live data" to see what it would do now.') + '</div>';
+      $("aa-logfoot").innerHTML = "";
+      return;
+    }
+    var mode = current ? current.mode : "auto";
+    $("aa-logtable").innerHTML = '<table class="aa-log"><thead><tr><th style="width:150px">When</th><th>Machine</th><th>Kind</th><th>Status</th>' +
+      '<th>Decided by</th><th>Timing</th><th>Result</th></tr></thead><tbody>' +
+      rows.map(function (h) {
+        var open = !!LOG.open[h.uuid];
+        var res = (h.results || []);
+        var bad = res.filter(function (x) { return x.status !== "ok"; }).length;
+        var row = '<tr class="row' + (open ? " open" : "") + (h._fresh ? " fresh" : "") + '" data-run="' + esc(h.uuid) + '" tabindex="0" aria-expanded="' + open + '">' +
+          '<td>' + esc(when(h.created_at)) + '</td><td>' + esc(boardName(h.source_board_uuid)) + '</td>' +
+          '<td>' + (h.kind === "clear" ? "undo" : "fired") + '</td><td>' + statusChip(h.status) + '</td>' +
+          '<td>' + esc(h.decided_by || (h.status === "awaiting_approval" ? "" : (mode === "auto" ? "automatic" : ""))) + '</td>' +
+          '<td class="aa-sub">' + timing(h) + '</td>' +
+          '<td>' + esc(h.detail || "") + (bad ? ' <span class="aa-st bad">' + bad + ' failed</span>' : "") + '</td></tr>';
+        if (!open) { return row; }
+        var t = h.trigger || {}, tm = t.timing || {};
+        return row + '<tr class="more"><td colspan="7"><dl>' +
+          '<dt>Why it fired</dt><dd>' + (t.conditions || t.property ? whyText(t) : '<span class="aa-sub">not recorded</span>') + '</dd>' +
+          (tm.total_ms !== undefined && tm.total_ms !== null ? '<dt>Timing</dt><dd>held ' + esc(t.held_seconds || 0) + ' s &rarr; fired &rarr; ' +
+            'waited ' + esc(msText(tm.wait_ms)) + ' &rarr; actions ' + esc(msText(tm.exec_ms)) + ' &rarr; <b>done in ' + esc(msText(tm.total_ms)) + '</b></dd>' : "") +
+          (h.decided_by ? '<dt>Decided</dt><dd>' + esc(h.decided_by) + ' at ' + esc(when(h.decided_at)) + '</dd>' : "") +
+          (h.expires_at && h.status === "awaiting_approval" ? '<dt>Expires</dt><dd>' + esc(when(h.expires_at)) + ' &middot; <a href="' + esc(URL.queue) + '">decide in the queue</a></dd>' : "") +
+          '<dt>Actions</dt><dd>' + (res.length ? '<ul class="aa-results">' + res.map(function (x) {
+            return '<li><span class="aa-st ' + (x.status === "ok" ? "ok" : "bad") + '">' + (x.status === "ok" ? "ok" : "failed") + '</span> ' +
+              esc(x.action_type) + ' on ' + esc(boardName(x.target_board_uuid)) + (x.detail ? ': <span class="aa-sub">' + esc(x.detail) + '</span>' : "") + '</li>';
+          }).join("") + '</ul>' : '<span class="aa-sub">none ran</span>') + '</dd>' +
+          '<dt>Run id</dt><dd class="aa-mono">' + esc(h.uuid) + '</dd>' +
+          '</dl></td></tr>';
+      }).join("") + '</tbody></table>';
+    $("aa-logfoot").innerHTML = LOG.next ? '<span class="aa-sub">Live updates stop while older runs are shown.</span>' +
+      '<button type="button" class="btn btn-default btn-sm" id="aa-lmore">Load older runs</button>' :
+      (LOG.older ? '<span class="aa-sub">End of the log.</span><button type="button" class="btn btn-default btn-sm" id="aa-lnewest">Back to the newest</button>' : "");
+    if ($("aa-lmore")) { $("aa-lmore").onclick = function () { loadLog(false); }; }
+    if ($("aa-lnewest")) { $("aa-lnewest").onclick = function () { loadLog(true); }; }
+  }
+  function exportCsv() {
+    var cell = function (v) { v = v === null || v === undefined ? "" : String(v); return '"' + v.replace(/"/g, '""') + '"'; };
+    var head = ["created_utc", "run", "machine", "kind", "status", "decided_by", "held_s", "wait_ms", "exec_ms", "total_ms", "detail", "results"];
+    var lines = [head.join(",")].concat(LOG.rows.map(function (h) {
+      var t = h.trigger || {}, tm = t.timing || {};
+      return [h.created_at, h.uuid, boardName(h.source_board_uuid), h.kind, h.status, h.decided_by, t.held_seconds,
+              tm.wait_ms, tm.exec_ms, tm.total_ms, h.detail,
+              (h.results || []).map(function (x) { return x.action_type + "@" + boardName(x.target_board_uuid) + ":" + x.status; }).join("; ")
+             ].map(cell).join(",");
+    }));
+    var a = document.createElement("a");
+    a.href = URL_API.createObjectURL(new Blob([lines.join("\n")], {type: "text/csv"}));
+    a.download = (current ? current.name.replace(/[^A-Za-z0-9_-]+/g, "_") : "rule") + "_runs.csv";
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  }
+
+  function ruleByUuid(u) { for (var i = 0; i < rules.length; i++) { if (rules[i].uuid === u) { return rules[i]; } } return null; }
+
+  // ------------------------------------------------------------ actions
+  document.addEventListener("click", function (ev) {
+    var el = ev.target;
+    if (!$("aa").contains(el)) { return; }
+    if (el.id === "aa-pause") { live.paused = !live.paused; if (!live.paused) { refresh(); } else { renderNav(); } return; }
+    if (el.getAttribute("data-approve") || el.getAttribute("data-reject")) {
+      var id = el.getAttribute("data-approve") || el.getAttribute("data-reject");
+      var decision = el.getAttribute("data-approve") ? "approve" : "reject";
+      el.disabled = true;
+      call("POST", API + "runs/" + id + "/" + decision + "/", {}).then(function (r) {
+        refresh().then(function () { if (!r.ok) { lastError = r.data.error || (decision + " failed"); renderNav(); } });
+      });
+      return;
+    }
+    if (el.hasAttribute("data-toggle")) { return; }
+    if (el.getAttribute("data-test")) {
+      var u = CFG.uuid; testResult = {rule: u, data: {boards: []}, error: null};
+      el.disabled = true; el.textContent = "Testing…";
+      call("POST", API + "rules/" + u + "/test/", {}).then(function (r) {
+        testResult = {rule: u, data: r.data, error: r.ok ? null : (r.data.error || "test failed")};
+        renderDefinition();
+      });
+      return;
+    }
+    if (el.getAttribute("data-delete")) { confirmDelete(current); return; }
+    var runRow = el.closest ? el.closest("tr[data-run]") : null;
+    if (runRow && !el.closest("a")) {
+      var ru = runRow.getAttribute("data-run");
+      if (LOG.open[ru]) { delete LOG.open[ru]; } else { LOG.open[ru] = true; }
+      renderLogTable();
+      return;
+    }
+    var row = el.closest ? el.closest("tr[data-rule]") : null;
+    if (row && !el.closest("a")) { location.href = URL.rule(row.getAttribute("data-rule")); }
+  });
+  document.addEventListener("keydown", function (ev) {
+    var row = ev.target && ev.target.closest ? ev.target.closest("tr[data-run]") : null;
+    if (row && (ev.key === "Enter" || ev.key === " ")) { ev.preventDefault(); row.click(); }
+  });
+  document.addEventListener("change", function (ev) {
+    var el = ev.target;
+    if (el.hasAttribute && el.hasAttribute("data-toggle")) {
+      var u = el.getAttribute("data-toggle");
+      call("PATCH", API + "rules/" + u + "/", {enabled: el.checked}).then(function (r) {
+        refresh().then(function () { if (!r.ok) { lastError = r.data.error || "could not change the rule"; renderNav(); } });
+      });
+    }
+  });
+
+  function confirmDelete(r) {
+    if (!r) { return; }
+    $("aa-modal-host").innerHTML = '<div class="aa-backdrop"></div><div class="aa-modal"><div class="aa-dialog small">' +
+      '<div class="h"><h4>Delete "' + esc(r.name) + '"?</h4></div>' +
+      '<div class="b">The rule and its whole run log are deleted. To stop it for a while, disable it instead.</div>' +
+      '<div class="f"><span class="sp"></span><button type="button" class="btn btn-default" id="aa-del-no">Cancel</button>' +
+      '<button type="button" class="btn btn-danger" id="aa-del-yes">Delete</button></div></div></div>';
+    $("aa-del-no").onclick = closeModal;
+    $("aa-del-yes").onclick = function () {
+      call("DELETE", API + "rules/" + r.uuid + "/").then(function (res) {
+        closeModal();
+        if (!res.ok) { lastError = res.data.error || "delete failed"; renderNav(); return; }
+        location.href = URL.rules;
+      });
+    };
+  }
+  function closeModal() { $("aa-modal-host").innerHTML = ""; }
+
+  // --------------------------------------------------------------- form
+  var F = null;        // the rule being edited
+  var twinInfo = {};   // board uuid -> twin status (reported, allowed)
+
+  function blankRule() {
+    return {name: "", description: "", source: {boards: []},
+            trigger: {type: "threshold", match: "all", for_seconds: 0,
+                      conditions: [{property: "", op: ">", value: "", clear_value: null}]},
+            actions: [], on_clear: [], mode: null, cooldown_seconds: 300, approval_timeout: 600, enabled: true};
+  }
+  function openForm(existing) {
+    F = {step: 1, uuid: existing ? existing.uuid : null, errors: [], original: existing ? existing.name : "",
+         rule: JSON.parse(JSON.stringify(existing ? {
+           name: existing.name, description: existing.description || "", source: existing.source,
+           trigger: existing.trigger, actions: existing.actions || [], on_clear: existing.on_clear || [],
+           mode: existing.mode, cooldown_seconds: existing.cooldown_seconds,
+           approval_timeout: existing.approval_timeout, enabled: existing.enabled} : blankRule()))};
+    F.watchMode = isGroup(F.rule.source) ? "group" : "boards";
+    if (!F.rule.source.boards && !isGroup(F.rule.source)) { F.rule.source.boards = []; }
+    var t0 = F.rule.trigger;
+    if (t0.type === "event") { F.rule.trigger = {type: "event", event: t0.event, for_seconds: t0.for_seconds || 0, match: "all", conditions: []}; loadTwins().then(renderForm); return; }
+    F.rule.trigger = {type: "threshold", match: t0.match || "all", for_seconds: t0.for_seconds || 0,
+                      conditions: condsOf(t0).map(function (c) {
+                        return {property: c.property || "", op: c.op || ">", value: c.value === undefined ? "" : c.value,
+                                clear_value: c.clear_value === undefined ? null : c.clear_value}; })};
+    loadTwins().then(renderForm);
+  }
+  // The machines a rule watches: listed ones, or a group's current members.
+  function sourceBoards() {
+    var src = F.rule.source || {};
+    return isGroup(src) ? matchBoards(src) : (src.boards || []);
+  }
+  function loadTwins() {
+    var bs = sourceBoards().slice(0, 10).filter(function (u) { return !twinInfo[u]; });
+    return Promise.all(bs.map(function (u) {
+      return call("GET", API + "twin/" + u + "/").then(function (r) { twinInfo[u] = r.ok ? r.data : {error: r.data.error || "twin unavailable"}; });
+    }));
+  }
+  function reportedProps() {
+    var out = {};
+    sourceBoards().forEach(function (u) {
+      var rep = (twinInfo[u] || {}).reported || {};
+      Object.keys(rep).forEach(function (k) { if (!(k in out)) { out[k] = rep[k]; } });
+    });
+    return out;
+  }
+  function allowedProps() {
+    var out = {};
+    catalog.boards.forEach(function (b) {
+      var a = (twinInfo[b.uuid] || {}).allowed || {};
+      Object.keys(a).forEach(function (k) { if (!(k in out)) { out[k] = a[k]; } });
+    });
+    sourceBoards().forEach(function (u) {
+      var a = (twinInfo[u] || {}).allowed || {};
+      Object.keys(a).forEach(function (k) { out[k] = a[k]; });
+    });
+    return out;
+  }
+
+  var STEP_NAMES = ["1. Watch", "2. When", "3. Do", "4. Mode and review"];
+  function renderForm() {
+    var s = F.step, body = "";
+    if (s === 1) { body = formWatch(); }
+    if (s === 2) { body = formWhen(); }
+    if (s === 3) { body = formDo(); }
+    if (s === 4) { body = formReview(); }
+    var back = F.uuid ? URL.rule(F.uuid) : URL.rules;
+    $("aa-page").innerHTML = '<div class="aa-crumb"><a href="' + esc(back) + '">&larr; ' + (F.uuid ? esc(F.rule.name || "the rule") : "Rules") + '</a></div>' +
+      '<div class="aa-card aa-form" id="aa-form">' +
+      '<div class="h"><h4>' + (F.uuid ? "Edit rule: " + esc(F.original || "") : "Create rule") + '</h4></div>' +
+      '<div class="aa-steps">' + STEP_NAMES.map(function (n, i) {
+        return '<div class="' + (i + 1 === s ? "on" : (i + 1 < s ? "done" : "")) + '">' + n + '</div>'; }).join("") + '</div>' +
+      '<div class="b">' + (F.errors.length ? '<div class="aa-errors"><ul>' + F.errors.map(function (e) { return '<li>' + esc(e) + '</li>'; }).join("") + '</ul></div>' : "") +
+      body + '</div>' +
+      '<div class="f"><button type="button" class="btn btn-default" id="aa-f-cancel">Cancel</button><span class="sp"></span>' +
+      (s > 1 ? '<button type="button" class="btn btn-default" id="aa-f-back">Back</button>' : "") +
+      (s < 4 ? '<button type="button" class="btn btn-primary" id="aa-f-next">Next</button>'
+             : '<button type="button" class="btn btn-primary" id="aa-f-save">' + (F.uuid ? "Save changes" : "Create rule") + '</button>') +
+      '</div></div>';
+    $("aa-f-cancel").onclick = function () { F = null; location.href = back; };
+    if ($("aa-f-back")) { $("aa-f-back").onclick = function () { readStep(); F.errors = []; F.step--; renderForm(); }; }
+    if ($("aa-f-next")) { $("aa-f-next").onclick = function () { readStep(); if (checkStep()) { F.step++; loadTwins().then(renderForm).then(toTop); } else { renderForm(); toTop(); } }; }
+    if ($("aa-f-save")) { $("aa-f-save").onclick = save; }
+    bindForm();
+  }
+
+  function toTop() { var c = $("aa-form"); if (c && c.getBoundingClientRect().top < 0) { c.scrollIntoView(); } }
+
+  function groupPicker(prefix, spec) {
+    spec = spec || {};
+    var opt = function (list, cur, label) {
+      return '<option value="">any ' + label + '</option>' + list.map(function (v) {
+        var val = v.uuid || v, txt = v.name || v;
+        return '<option value="' + esc(val) + '"' + (cur === val ? " selected" : "") + '>' + esc(txt) + '</option>'; }).join("");
+    };
+    return '<div class="aa-row"><div><label>Fleet (production line)</label><select class="form-control" data-g="' + prefix + '-fleet">' +
+      opt(catalog.fleets || [], spec.fleet, "fleet") + '</select></div>' +
+      '<div><label>Machine profile</label><select class="form-control" data-g="' + prefix + '-profile">' + opt(distinct("profile"), spec.profile, "profile") + '</select></div>' +
+      '<div><label>Board type</label><select class="form-control" data-g="' + prefix + '-type">' + opt(distinct("type"), spec.board_type, "type") + '</select></div></div>';
+  }
+  function readGroup(host, prefix) {
+    var g = {}, v = function (k) { var el = host.querySelector('[data-g="' + prefix + '-' + k + '"]'); return el ? el.value : ""; };
+    if (v("fleet")) { g.fleet = v("fleet"); }
+    if (v("profile")) { g.profile = v("profile"); }
+    if (v("type")) { g.board_type = v("type"); }
+    return g;
+  }
+  function formWatch() {
+    var src = F.rule.source || {}, group = F.watchMode === "group";
+    var sel = src.boards || [];
+    var body = group
+      ? groupPicker("w", src) + (function () {
+          var m = matchBoards(src);
+          return '<div class="aa-hint">Matches ' + m.length + ' machine(s) now' + (m.length ? ': ' + esc(names(m)) : "") +
+            '. Machines added to the group later are covered automatically.</div>';
+        })()
+      : '<div class="aa-boards">' + (catalog.boards.length ? catalog.boards.map(function (b) {
+          return '<label><input type="checkbox" data-board="' + esc(b.uuid) + '"' + (sel.indexOf(b.uuid) >= 0 ? " checked" : "") + '> ' +
+            '<strong>' + esc(b.name) + '</strong> <span class="aa-sub">' + esc(b.profile || "") + (b.fleet ? " · fleet " + esc(fleetName(b.fleet)) : "") + '</span>' +
+            '<span class="aa-st ' + (b.online ? "ok" : "off") + '" style="margin-left:auto">' + (b.online ? "online" : "offline") + '</span>' +
+            (b.twin ? "" : ' <span class="aa-chip">no twin</span>') + '</label>';
+        }).join("") : '<div class="aa-empty" style="padding:10px">No machine found.</div>') + '</div>' +
+        '<div class="aa-hint">Selected: ' + sel.length + '.</div>';
+    return '<p>Which machines does this rule watch? It is checked on each of them separately.</p>' +
+      '<div class="aa-row"><div><label style="color:var(--ink);font-weight:400"><input type="radio" name="f-wmode" value="boards"' + (group ? "" : " checked") + '> Specific machines</label></div>' +
+      '<div><label style="color:var(--ink);font-weight:400"><input type="radio" name="f-wmode" value="group"' + (group ? " checked" : "") + '> A group: fleet, profile or board type</label></div></div>' +
+      body;
+  }
+
+  function valueInput(id, sample, current, rule) {
+    var t = rule ? rule.type : (typeof sample === "boolean" ? "boolean" : (typeof sample === "number" ? "number" : "string"));
+    if (t === "boolean") {
+      return '<select class="form-control" id="' + id + '" data-kind="boolean">' +
+        ['true', 'false'].map(function (v) { return '<option' + (String(current) === v ? " selected" : "") + '>' + v + '</option>'; }).join("") + '</select>';
+    }
+    if (rule && rule.enum) {
+      return '<select class="form-control" id="' + id + '" data-kind="' + (t === "string" ? "string" : "number") + '">' +
+        rule.enum.map(function (v) { return '<option' + (current === v ? " selected" : "") + '>' + esc(v) + '</option>'; }).join("") + '</select>';
+    }
+    if (t === "number" || t === "integer") {
+      return '<input type="number" step="any" class="form-control" style="width:120px" id="' + id + '" data-kind="number" value="' +
+        esc(current === "" || current === null || current === undefined ? "" : current) + '"' +
+        (rule && rule.min !== undefined ? ' min="' + rule.min + '"' : "") + (rule && rule.max !== undefined ? ' max="' + rule.max + '"' : "") + '>';
+    }
+    return '<input type="text" class="form-control" id="' + id + '" data-kind="string" value="' + esc(current) + '">';
+  }
+  function readValue(el) {
+    if (!el) { return null; }
+    var k = el.getAttribute("data-kind"), v = el.value;
+    if (k === "boolean") { return v === "true"; }
+    if (k === "number") { return v === "" ? "" : Number(v); }
+    return v;
+  }
+
+  function condRow(c, i, props, keys, n) {
+    var sample = props[c.property], numeric = typeof sample === "number" || typeof c.value === "number";
+    return '<div class="aa-act" data-cond="' + i + '">' +
+      (n > 1 ? '<button type="button" class="aa-link x" data-rmcond="' + i + '">remove</button>' : "") +
+      '<div class="aa-row" style="margin-bottom:0"><div><label>Property</label>' +
+      (keys.length ? '<select class="form-control" data-c="prop"><option value="">choose…</option>' + keys.map(function (k) {
+        return '<option value="' + esc(k) + '"' + (k === c.property ? " selected" : "") + '>' + esc(k) + '  (now ' + esc(fmtVal(props[k])) + ')</option>'; }).join("") + '</select>'
+        : '<input class="form-control" data-c="prop" value="' + esc(c.property) + '" placeholder="e.g. spindle_power_kw">') +
+      '</div><div><label>is</label><select class="form-control" data-c="op">' + OPS.map(function (o) {
+        var dis = !numeric && [">", ">=", "<", "<="].indexOf(o) >= 0;
+        return '<option value="' + o + '"' + (o === c.op ? " selected" : "") + (dis ? " disabled" : "") + '>' + esc(OP_WORDS[o]) + ' (' + o + ')</option>'; }).join("") + '</select></div>' +
+      '<div><label>Value</label>' + valueInput("c-" + i + "-val", sample, c.value) + '</div>' +
+      (numeric ? '<div><label>Re-arm only past (optional)</label><input type="number" step="any" class="form-control" style="width:120px" data-c="clear" value="' +
+        esc(c.clear_value === null ? "" : c.clear_value) + '"></div>' : "") + '</div></div>';
+  }
+
+  function formWhen() {
+    var t = F.rule.trigger;
+    var kindSel = '<div class="aa-row"><div><label>Fire on</label><select class="form-control" id="f-kind">' +
+      [["threshold", "values the machine reports"], ["board.offline", "the board going offline"], ["board.online", "the board coming back online"]].map(function (o) {
+        var cur = t.type === "event" ? t.event : "threshold";
+        return '<option value="' + o[0] + '"' + (o[0] === cur ? " selected" : "") + '>' + o[1] + '</option>'; }).join("") + '</select></div></div>';
+    if (t.type === "event") {
+      return kindSel + '<div class="aa-row"><div><label>For at least (seconds)</label><input type="number" min="0" class="form-control" style="width:110px" id="f-for" value="' +
+        esc(t.for_seconds || 0) + '"></div></div><div class="aa-hint">The board status comes from IoTronic (the agent\'s connection), not from the twin. ' +
+        'Example: offline for 60 s ignores a short network glitch. The rule is over when the board is back.</div>';
+    }
+    return kindSel + formWhenValues();
+  }
+  function formWhenValues() {
+    var t = F.rule.trigger, props = reportedProps(), keys = Object.keys(props).sort(), n = t.conditions.length;
+    var errs = sourceBoards().slice(0, 10).filter(function (u) { return (twinInfo[u] || {}).error; });
+    return (errs.length ? '<div class="aa-banner">Could not read the twin of ' + esc(names(errs)) + '; you can still type the property.</div>' : "") +
+      '<p>When should it fire? Use the values the machine reports; add conditions to combine several.</p>' +
+      (n > 1 ? '<div class="aa-row"><div><label>Fire when</label><select class="form-control" id="f-match">' +
+        '<option value="all"' + (t.match !== "any" ? " selected" : "") + '>ALL conditions are true (and)</option>' +
+        '<option value="any"' + (t.match === "any" ? " selected" : "") + '>ANY condition is true (or)</option></select></div></div>' : "") +
+      t.conditions.map(function (c, i) {
+        return (i > 0 ? '<div class="aa-sub" style="margin:-2px 0 6px 4px;font-weight:600">' + (t.match === "any" ? "OR" : "AND") + '</div>' : "") +
+          condRow(c, i, props, keys, n);
+      }).join("") +
+      '<button type="button" class="btn btn-default btn-sm" id="f-addcond"' + (n >= 10 ? " disabled" : "") + '>+ Add condition</button>' +
+      '<div class="aa-row" style="margin-top:12px"><div><label>For at least (seconds)</label><input type="number" min="0" class="form-control" style="width:110px" id="f-for" value="' + esc(t.for_seconds || 0) + '"></div></div>' +
+      '<div class="aa-hint">"For at least" applies to the whole combination and ignores short spikes. "Re-arm only past" stops a value hovering near its threshold from firing again and again (fire above 8.5, re-arm below 8.0). ' +
+      'With ALL, the rule is over as soon as one condition is clearly back; with ANY, only when every condition is back.</div>';
+  }
+
+  function actionEditor(list, i, field) {
+    var a = list[i], allowed = allowedProps();
+    var head = '<div class="aa-act" data-field="' + field + '" data-index="' + i + '"><button type="button" class="aa-link x" data-remove="' + field + ':' + i + '">remove</button>';
+    var typeSel = '<div><label>Action</label><select class="form-control" data-a="type">' +
+      [["twin_desired", "Set a twin property"], ["plugin", "Run a plugin"], ["board_action", "Board action"], ["service", "Board service"],
+       ["webservice", "Webservice"], ["notify", "Notify (webhook)"]].map(function (o) {
+        return '<option value="' + o[0] + '"' + (o[0] === a.type ? " selected" : "") + '>' + o[1] + '</option>'; }).join("") + '</select></div>';
+    var fields = "";
+    if (a.type === "twin_desired") {
+      var prop = Object.keys(a.properties || {})[0] || "", keys = Object.keys(allowed).sort();
+      fields = '<div><label>Property (allow list)</label><select class="form-control" data-a="prop"><option value="">choose…</option>' +
+        keys.map(function (k) { return '<option' + (k === prop ? " selected" : "") + '>' + esc(k) + '</option>'; }).join("") + '</select></div>' +
+        (prop ? '<div><label>Value</label>' + valueInput("a-" + field + "-" + i + "-val", undefined, (a.properties || {})[prop], allowed[prop] || {type: "string"}) + '</div>' : "");
+      if (!keys.length) { fields += '<div class="aa-hint">No property of these machines is on the allow list (conf_twin/twin_allowlist.json).</div>'; }
+    } else if (a.type === "plugin") {
+      fields = '<div><label>Plugin</label><select class="form-control" data-a="plugin"><option value="">choose…</option>' +
+        catalog.plugins.map(function (p) { return '<option value="' + esc(p.uuid) + '"' + (p.uuid === a.plugin || p.name === a.plugin ? " selected" : "") + '>' + esc(p.name) + '</option>'; }).join("") +
+        '</select></div><div><label>Do</label><select class="form-control" data-a="paction">' + PLUGIN_ACTIONS.map(function (o) {
+          return '<option value="' + o[0] + '"' + (o[0] === a.action ? " selected" : "") + '>' + o[1] + '</option>'; }).join("") + '</select></div>' +
+        '<div><label>&nbsp;</label><label style="color:var(--ink)"><input type="checkbox" data-a="inject"' + (a.inject_if_missing ? " checked" : "") + '> inject if missing</label></div>' +
+        '<div style="flex-basis:100%"><label>Parameters (JSON)</label><input class="form-control aa-mono" data-a="params" value="' + esc(JSON.stringify(a.parameters || {})) + '"></div>';
+    } else if (a.type === "board_action") {
+      fields = '<div><label>Board action</label><select class="form-control" data-a="baction">' + BOARD_ACTIONS.map(function (o) {
+        return '<option value="' + o[0] + '"' + (o[0] === a.action ? " selected" : "") + '>' + o[1] + '</option>'; }).join("") + '</select></div>';
+    } else if (a.type === "notify") {
+      fields = '<div><label>Event</label><select class="form-control" data-a="event">' + ["automation.fired", "automation.cleared"].map(function (e) {
+        return '<option' + (e === a.event ? " selected" : "") + '>' + e + '</option>'; }).join("") + '</select></div>';
+    } else if (a.type === "service") {
+      fields = '<div><label>Service</label><select class="form-control" data-a="service"><option value="">choose…</option>' +
+        (catalog.services || []).map(function (x) { return '<option value="' + esc(x.uuid) + '"' + (x.uuid === a.service || x.name === a.service ? " selected" : "") + '>' +
+          esc(x.name) + (x.port ? ' (' + esc(x.protocol || "") + ' ' + esc(x.port) + ')' : "") + '</option>'; }).join("") + '</select></div>' +
+        '<div><label>Do</label><select class="form-control" data-a="saction">' + SERVICE_ACTIONS.map(function (o) {
+          return '<option value="' + o[0] + '"' + (o[0] === a.action ? " selected" : "") + '>' + o[1] + '</option>'; }).join("") + '</select></div>';
+    } else if (a.type === "webservice") {
+      fields = '<div><label>Do</label><select class="form-control" data-a="waction">' + WEBSERVICE_ACTIONS.map(function (o) {
+          return '<option value="' + o[0] + '"' + (o[0] === a.action ? " selected" : "") + '>' + o[1] + '</option>'; }).join("") + '</select></div>' +
+        (a.action === "create" ? '<div><label>Name</label><input class="form-control" data-a="wname" value="' + esc(a.name || "") + '"></div>' +
+          '<div><label>Port</label><input type="number" min="1" max="65535" class="form-control" style="width:100px" data-a="wport" value="' + esc(a.port || "") + '"></div>' +
+          '<div><label>&nbsp;</label><label style="color:var(--ink);font-weight:400"><input type="checkbox" data-a="wsecure"' + (a.secure !== false ? " checked" : "") + '> HTTPS</label></div>' : "") +
+        (a.action === "enable" ? '<div><label>DNS name</label><input class="form-control" data-a="wdns" value="' + esc(a.dns || "") + '"></div>' +
+          '<div><label>Zone</label><input class="form-control" data-a="wzone" value="' + esc(a.zone || "") + '"></div>' +
+          '<div><label>Email (certificate)</label><input class="form-control" data-a="wemail" value="' + esc(a.email || "") + '"></div>' : "") +
+        '<div class="aa-hint" style="flex-basis:100%">Webservices need Designate (OpenStack DNS) configured for IoTronic; without it the action fails with a clear error.</div>';
+    }
+    var tgt = (!a.target || a.target === "source") ? "source" : (a.target.boards ? "boards" : "group");
+    var target = '<div><label>On</label><select class="form-control" data-a="target"><option value="source"' + (tgt === "source" ? " selected" : "") +
+      '>the machine that fired</option><option value="boards"' + (tgt === "boards" ? " selected" : "") + '>these machines…</option>' +
+      '<option value="group"' + (tgt === "group" ? " selected" : "") + '>a group…</option></select></div>';
+    var pick = tgt === "boards" ? '<div style="flex-basis:100%">' + catalog.boards.map(function (b) {
+      return '<label style="font-weight:400;margin-right:12px;color:var(--ink)"><input type="checkbox" data-tb="' + esc(b.uuid) + '"' +
+        ((a.target.boards || []).indexOf(b.uuid) >= 0 ? " checked" : "") + '> ' + esc(b.name) + '</label>'; }).join("") + '</div>' :
+      (tgt === "group" ? '<div style="flex-basis:100%">' + groupPicker("t" + field + i, a.target) +
+        '<div class="aa-hint">Now: ' + esc(names(matchBoards(a.target)) || "no machine") + '</div></div>' : "");
+    var risk = actionRisk(a);
+    return head + '<div class="aa-row">' + typeSel + fields + target + pick + '</div>' +
+      (risk === "high" ? '<span class="aa-chip high">high risk</span>' : "") + '</div>';
+  }
+
+  function formDo() {
+    var r = F.rule;
+    return '<p>What should happen? Actions run in order; a failure on one machine does not stop the others.</p>' +
+      r.actions.map(function (a, i) { return actionEditor(r.actions, i, "actions"); }).join("") +
+      '<button type="button" class="btn btn-default btn-sm" data-add="actions">+ Add action</button>' +
+      '<h5 style="margin-top:18px">When it clears <small class="aa-sub">(optional, usually to undo the above)</small></h5>' +
+      r.on_clear.map(function (a, i) { return actionEditor(r.on_clear, i, "on_clear"); }).join("") +
+      '<button type="button" class="btn btn-default btn-sm" data-add="on_clear">+ Add undo action</button>';
+  }
+
+  function formReview() {
+    var r = F.rule, risk = ruleRisk(r);
+    if (!r.mode) { r.mode = risk === "high" ? "confirm" : "auto"; }
+    var autoBlocked = risk === "high" && !CFG.can_auto_high_risk;
+    if (autoBlocked) { r.mode = "confirm"; }
+    var when = r.trigger.type === "event" ? "the board " + (EVENT_WORDS[r.trigger.event] || r.trigger.event)
+      : r.trigger.conditions.map(function (c) { return c.property + " is " + (OP_WORDS[c.op] || c.op) + " " + fmtVal(c.value); }).join(r.trigger.match === "any" ? " or " : " and ");
+    var summary = "When, on " + describeSelector(r.source) + ", " + when +
+      (r.trigger.for_seconds ? " for " + r.trigger.for_seconds + " s" : "") + ": " +
+      r.actions.map(describeAction).join("; ") + ". " + (r.mode === "auto" ? "Runs automatically" : "Waits for an operator's confirmation") +
+      ". Reacts again at once if the problem comes back; pauses after 3 runs within " + r.cooldown_seconds + " s on one machine." +
+      (r.on_clear.length ? " When it clears: " + r.on_clear.map(describeAction).join("; ") + "." : "");
+    return '<div class="aa-row"><div style="flex:1"><label>Name</label><input class="form-control" id="f-name" value="' + esc(r.name) + '" placeholder="e.g. Avoid a power alarm"></div></div>' +
+      '<div class="aa-row"><div style="flex:1"><label>Description (optional)</label><input class="form-control" id="f-desc" value="' + esc(r.description) + '"></div></div>' +
+      '<div class="aa-row"><div><label>Mode</label>' +
+      '<label style="color:var(--ink);font-weight:400"><input type="radio" name="f-mode" value="auto"' + (r.mode === "auto" ? " checked" : "") + (autoBlocked ? " disabled" : "") + '> Auto: run immediately</label>' +
+      '<label style="color:var(--ink);font-weight:400"><input type="radio" name="f-mode" value="confirm"' + (r.mode === "confirm" ? " checked" : "") + '> Needs confirmation by an operator</label>' +
+      (autoBlocked ? '<div class="aa-hint">This rule has a high-risk action; only an admin can set it to Auto.</div>' : "") + '</div>' +
+      '<div><label title="A problem that comes back after being fixed is handled at once. This only pauses a rule that ran 3 times within this window on one machine (a loop or a flapping sensor).">Flap window (s)</label><input type="number" min="30" class="form-control" style="width:110px" id="f-cool" value="' + esc(r.cooldown_seconds) + '"></div>' +
+      '<div><label>Approval expires after (s)</label><input type="number" min="30" class="form-control" style="width:110px" id="f-appr" value="' + esc(r.approval_timeout) + '"></div>' +
+      '<div><label>&nbsp;</label><label style="color:var(--ink);font-weight:400"><input type="checkbox" id="f-enabled"' + (r.enabled ? " checked" : "") + '> enabled</label></div></div>' +
+      '<div class="aa-summary"><strong>Summary</strong><div>' + esc(summary) + '</div></div>' +
+      '<div class="aa-hint">After saving, use "Test on live data" on the rule to see what it would do right now.</div>';
+  }
+
+  function readStep() {
+    var r = F.rule, host = $("aa-form");
+    if (F.step === 1) {
+      var wm = host.querySelector('input[name="f-wmode"]:checked');
+      F.watchMode = wm ? wm.value : F.watchMode;
+      if (F.watchMode === "group") {
+        r.source = host.querySelector('[data-g="w-fleet"]') ? readGroup(host, "w") : (isGroup(r.source) ? r.source : {});
+      } else {
+        var cb = host.querySelectorAll("input[data-board]");
+        r.source = {boards: cb.length ? Array.prototype.map.call(host.querySelectorAll("input[data-board]:checked"), function (e) { return e.getAttribute("data-board"); })
+                                      : (r.source.boards || [])};
+      }
+    } else if (F.step === 2) {
+      var kind = $("f-kind") ? $("f-kind").value : (r.trigger.type === "event" ? r.trigger.event : "threshold");
+      if (kind !== "threshold") {
+        r.trigger = {type: "event", event: kind, match: "all", for_seconds: Number(($("f-for") || {}).value || 0), conditions: []};
+        return;
+      }
+      if (r.trigger.type === "event") {
+        r.trigger = {type: "threshold", match: "all", for_seconds: 0, conditions: [{property: "", op: ">", value: "", clear_value: null}]};
+        return;
+      }
+      Array.prototype.forEach.call(host.querySelectorAll(".aa-act[data-cond]"), function (box) {
+        var i = Number(box.getAttribute("data-cond")), c = r.trigger.conditions[i], q = function (k) { return box.querySelector('[data-c="' + k + '"]'); };
+        if (!c) { return; }
+        c.property = (q("prop").value || "").trim();
+        c.op = q("op").value;
+        c.value = readValue($("c-" + i + "-val"));
+        c.clear_value = q("clear") && q("clear").value !== "" ? Number(q("clear").value) : null;
+        if (["==", "!="].indexOf(c.op) >= 0) { c.clear_value = null; }
+      });
+      r.trigger.match = $("f-match") ? $("f-match").value : (r.trigger.match || "all");
+      r.trigger.for_seconds = Number($("f-for").value || 0);
+    } else if (F.step === 3) {
+      ["actions", "on_clear"].forEach(function (field) {
+        Array.prototype.forEach.call(host.querySelectorAll('.aa-act[data-field="' + field + '"]'), function (box) {
+          var i = Number(box.getAttribute("data-index")), a = r[field][i], q = function (k) { return box.querySelector('[data-a="' + k + '"]'); };
+          if (!a) { return; }
+          if (a.type === "twin_desired" && q("prop")) {
+            var p = q("prop").value, vEl = box.querySelector('[id^="a-' + field + '-' + i + '-val"]');
+            a.properties = {}; if (p) { a.properties[p] = vEl ? readValue(vEl) : ""; }
+          } else if (a.type === "plugin") {
+            a.plugin = q("plugin").value; a.action = q("paction").value; a.inject_if_missing = q("inject").checked;
+            try { a.parameters = JSON.parse(q("params").value || "{}"); a._paramError = null; } catch (e) { a._paramError = "parameters are not valid JSON"; }
+          } else if (a.type === "board_action") { a.action = q("baction").value; }
+          else if (a.type === "notify") { a.event = q("event").value; }
+          else if (a.type === "service") { a.service = q("service").value; a.action = q("saction").value; }
+          else if (a.type === "webservice") {
+            a.action = q("waction").value;
+            if (q("wname")) { a.name = q("wname").value.trim(); a.port = Number(q("wport").value); a.secure = q("wsecure").checked; }
+            if (q("wdns")) { a.dns = q("wdns").value.trim(); a.zone = q("wzone").value.trim(); a.email = q("wemail").value.trim(); }
+          }
+          var tv = q("target").value;
+          if (tv === "source") { a.target = "source"; }
+          else if (tv === "group") { a.target = box.querySelector('[data-g="t' + field + i + '-fleet"]') ? readGroup(box, "t" + field + i) : (isGroup(a.target) ? a.target : {}); }
+          else { a.target = {boards: Array.prototype.map.call(box.querySelectorAll("input[data-tb]:checked"), function (e) { return e.getAttribute("data-tb"); })}; }
+        });
+      });
+    } else if (F.step === 4) {
+      r.name = $("f-name").value.trim(); r.description = $("f-desc").value.trim();
+      var m = $("aa-form").querySelector('input[name="f-mode"]:checked'); r.mode = m ? m.value : r.mode;
+      r.cooldown_seconds = Number($("f-cool").value); r.approval_timeout = Number($("f-appr").value);
+      r.enabled = $("f-enabled").checked;
+    }
+  }
+  function checkStep() {
+    var r = F.rule, e = [];
+    if (F.step === 1) {
+      if (F.watchMode === "group" && !isGroup(r.source)) { e.push("Choose a fleet, a profile or a board type."); }
+      if (F.watchMode !== "group" && !(r.source.boards || []).length) { e.push("Choose at least one machine."); }
+    }
+    if (F.step === 2 && r.trigger.type !== "event") {
+      r.trigger.conditions.forEach(function (c, i) {
+        var n = r.trigger.conditions.length > 1 ? " (condition " + (i + 1) + ")" : "";
+        if (!c.property) { e.push("Choose the property to watch" + n + "."); }
+        if (c.value === "" || c.value === null) { e.push("Give the value to compare with" + n + "."); }
+      });
+    }
+    if (F.step === 3) {
+      if (!r.actions.length) { e.push("Add at least one action."); }
+      r.actions.concat(r.on_clear).forEach(function (a) {
+        if (a.type === "twin_desired" && !Object.keys(a.properties || {}).length) { e.push("Choose the twin property to set."); }
+        if (a.type === "plugin" && !a.plugin) { e.push("Choose the plugin to run."); }
+        if (a._paramError) { e.push(a._paramError); }
+        if (a.target && a.target !== "source" && a.target.boards && !a.target.boards.length) { e.push("Choose the machines for an action set to \"these machines\"."); }
+        if (a.target && a.target !== "source" && typeof a.target === "object" && !a.target.boards && !isGroup(a.target)) { e.push("Choose the group (fleet, profile or type) for an action set to \"a group\"."); }
+        if (a.type === "service" && !a.service) { e.push("Choose the board service."); }
+        if (a.type === "webservice" && a.action === "create" && (!a.name || !(a.port >= 1 && a.port <= 65535))) { e.push("Give the webservice a name and a port."); }
+        if (a.type === "webservice" && a.action === "enable" && (!a.dns || !a.zone || !a.email)) { e.push("Give the DNS name, zone and email to enable webservices."); }
+      });
+    }
+    F.errors = e;
+    return !e.length;
+  }
+  function newAction(type) {
+    if (type === "plugin") { return {type: "plugin", plugin: "", action: "PluginStart", parameters: {}, inject_if_missing: true, target: "source"}; }
+    if (type === "board_action") { return {type: "board_action", action: "DevicePing", target: "source"}; }
+    if (type === "notify") { return {type: "notify", event: "automation.fired", target: "source"}; }
+    if (type === "service") { return {type: "service", service: "", action: "ServiceEnable", target: "source"}; }
+    if (type === "webservice") { return {type: "webservice", action: "create", name: "", port: "", secure: true, target: "source"}; }
+    return {type: "twin_desired", properties: {}, target: "source"};
+  }
+  function bindForm() {
+    var host = $("aa-form");
+    Array.prototype.forEach.call(host.querySelectorAll("[data-add]"), function (b) {
+      b.onclick = function () { readStep(); F.rule[b.getAttribute("data-add")].push(newAction("twin_desired")); renderForm(); };
+    });
+    Array.prototype.forEach.call(host.querySelectorAll("[data-remove]"), function (b) {
+      b.onclick = function () { readStep(); var p = b.getAttribute("data-remove").split(":"); F.rule[p[0]].splice(Number(p[1]), 1); renderForm(); };
+    });
+    Array.prototype.forEach.call(host.querySelectorAll('[data-a="type"]'), function (s) {
+      s.onchange = function () {
+        readStep(); var box = s.closest(".aa-act"), f = box.getAttribute("data-field"), i = Number(box.getAttribute("data-index"));
+        var keepTarget = F.rule[f][i].target; F.rule[f][i] = newAction(s.value); F.rule[f][i].target = keepTarget; renderForm();
+      };
+    });
+    Array.prototype.forEach.call(host.querySelectorAll('[data-a="target"],[data-a="prop"]'), function (s) {
+      s.onchange = function () {
+        readStep();
+        if (s.getAttribute("data-a") === "target" && s.value === "boards") {
+          var box = s.closest(".aa-act"); F.rule[box.getAttribute("data-field")][Number(box.getAttribute("data-index"))].target = {boards: []};
+        } else if (s.getAttribute("data-a") === "target" && s.value === "group") {
+          var gb = s.closest(".aa-act"); F.rule[gb.getAttribute("data-field")][Number(gb.getAttribute("data-index"))].target = {};
+        }
+        renderForm();
+      };
+    });
+    if (F.step === 2 && F.rule.trigger.type !== "event") {
+      Array.prototype.forEach.call(host.querySelectorAll('select[data-c="prop"]'), function (sel) {
+        sel.onchange = function () {
+          readStep(); var i = Number(sel.closest(".aa-act").getAttribute("data-cond"));
+          F.rule.trigger.conditions[i].value = ""; F.rule.trigger.conditions[i].clear_value = null; renderForm();
+        };
+      });
+      if ($("f-match")) { $("f-match").onchange = function () { readStep(); renderForm(); }; }
+      $("f-addcond").onclick = function () {
+        readStep(); F.rule.trigger.conditions.push({property: "", op: ">", value: "", clear_value: null}); renderForm();
+      };
+      Array.prototype.forEach.call(host.querySelectorAll("[data-rmcond]"), function (b) {
+        b.onclick = function () { readStep(); F.rule.trigger.conditions.splice(Number(b.getAttribute("data-rmcond")), 1); renderForm(); };
+      });
+    }
+    if (F.step === 1) {
+      Array.prototype.forEach.call(host.querySelectorAll('input[name="f-wmode"], [data-g^="w-"]'), function (el) {
+        el.onchange = function () {
+          if (el.name === "f-wmode") { F.watchMode = el.value; F.rule.source = el.value === "group" ? {} : {boards: []}; renderForm(); return; }
+          readStep(); renderForm();
+        };
+      });
+    }
+    if (F.step === 2 && $("f-kind")) { $("f-kind").onchange = function () { readStep(); loadTwins().then(renderForm); }; }
+    if (F.step === 3) {
+      Array.prototype.forEach.call(host.querySelectorAll('[data-g^="t"], [data-a="waction"]'), function (el) { el.onchange = function () { readStep(); renderForm(); }; });
+    }
+    if (F.step === 4) {
+      Array.prototype.forEach.call(host.querySelectorAll('input[name="f-mode"], #f-cool'), function (el) {
+        el.onchange = function () { readStep(); renderForm(); };
+      });
+    }
+  }
+  function cleanRule(r) {
+    var out = JSON.parse(JSON.stringify(r));
+    ["actions", "on_clear"].forEach(function (f) { out[f].forEach(function (a) { delete a._paramError; }); });
+    if (!out.description) { delete out.description; }
+    if (out.trigger.type === "event") { out.trigger = {type: "event", event: out.trigger.event, for_seconds: out.trigger.for_seconds}; }
+    else { out.trigger.conditions.forEach(function (c) { if (c.clear_value === null) { delete c.clear_value; } }); }
+    return out;
+  }
+  function save() {
+    readStep();
+    if (!F.rule.name) { F.errors = ["Give the rule a name."]; renderForm(); return; }
+    var body = cleanRule(F.rule);
+    var req = F.uuid ? call("PATCH", API + "rules/" + F.uuid + "/", body) : call("POST", API + "rules/", body);
+    $("aa-f-save").disabled = true;
+    req.then(function (r) {
+      if (!r.ok) {
+        var msg = r.data.error || "the conductor refused the rule";
+        F.errors = msg.replace(/^Invalid automation rule: /, "").split("; ");
+        renderForm(); return;
+      }
+      var u = r.data.uuid || F.uuid; F = null; location.href = URL.rule(u);
+    });
+  }
+
+  // New rule from Overview's "Automate…" link: new/?board=<uuid>&property=<name>
+  function openNew() {
+    var q = parseQuery();
+    openForm(null);
+    if (q.board && /^[0-9a-fA-F-]{36}$/.test(q.board)) {
+      var r = blankRule(); r.source = {boards: [q.board]};
+      if (q.property && /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(q.property)) { r.trigger.conditions[0].property = q.property; }
+      F.rule = r; F.step = 2; F.watchMode = "boards";
+      loadTwins().then(renderForm);
+      if (window.history && window.history.replaceState) { window.history.replaceState(null, "", location.pathname); }
+    }
+  }
+
+  function boot() {
+    // an old bookmark of the single page with ?board= still opens the form
+    var q = parseQuery();
+    if (PAGE === "rules" && q.board) { location.replace(URL.create + location.search); return; }
+    if (PAGE === "rule") { readFiltersFromUrl(); }
+    renderNav();
+    loadCatalog().then(function () {
+      if (PAGE === "edit") {
+        return Promise.all([loadQueue(), CFG.uuid ? loadRules() : null]).then(function () {
+          renderNav();
+          if (!CFG.uuid) { openNew(); return; }
+          var r = ruleByUuid(CFG.uuid);
+          if (!r) { $("aa-page").innerHTML = '<div class="aa-card"><div class="aa-body"><div class="aa-empty">This rule does not exist (or not in your project). <a href="' + esc(URL.rules) + '">Back to the rules</a></div></div></div>'; return; }
+          openForm(r);
+        });
+      }
+      return refresh();
+    });
+    setInterval(tick, REFRESH_MS);
+    document.addEventListener("visibilitychange", function () { if (!document.hidden) { tick(); } else { renderNav(); } });
+  }
+  boot();
+})();
+</script>
+{% endblock %}

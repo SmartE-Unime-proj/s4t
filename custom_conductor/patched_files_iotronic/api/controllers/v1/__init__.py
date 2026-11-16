@@ -33,6 +33,7 @@ from iotronic.api.controllers.v1 import plugin
 from iotronic.api.controllers.v1 import port
 from iotronic.api.controllers.v1 import request
 from iotronic.api.controllers.v1 import service
+from iotronic.api.controllers.v1 import automation
 from iotronic.api.controllers.v1 import webhook
 from iotronic.api.controllers.v1 import webservice
 
@@ -221,6 +222,14 @@ class Controller(rest.RestController):
         pecan.request.version = v
 
         return super(Controller, self)._route(args)
+
+
+# URL segments with a dash cannot be class attribute names; pecan looks
+# sub-controllers up with getattr, so set them explicitly.
+setattr(Controller, 'automation-rules',
+        automation.AutomationRulesController())
+setattr(Controller, 'automation-runs',
+        automation.AutomationRunsController())
 
 
 __all__ = ('Controller',)

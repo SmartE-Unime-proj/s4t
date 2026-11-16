@@ -962,3 +962,65 @@ class Connection(object):
     @abc.abstractmethod
     def destroy_webhook(self, webhook_id):
         """Destroy a webhook (by id or uuid)."""
+
+    # ------------------------------------------------------------------
+    # Automated actions (docs/Automated_Actions.md)
+    # ------------------------------------------------------------------
+
+    @abc.abstractmethod
+    def create_automation_rule(self, values):
+        """Create a rule. `values['trigger']` is stored as trigger_spec."""
+
+    @abc.abstractmethod
+    def get_automation_rule_by_uuid(self, rule_uuid):
+        """Return a rule, or raise AutomationRuleNotFound."""
+
+    @abc.abstractmethod
+    def get_automation_rule_list(self, filters=None, limit=None, marker=None,
+                                 sort_key=None, sort_dir=None):
+        """Filters: project_id, owner, enabled."""
+
+    @abc.abstractmethod
+    def update_automation_rule(self, rule_uuid, values):
+        """Update a rule."""
+
+    @abc.abstractmethod
+    def destroy_automation_rule(self, rule_uuid):
+        """Delete a rule with its states, runs and results."""
+
+    @abc.abstractmethod
+    def get_automation_states(self, rule_uuid=None):
+        """Trigger states, of one rule or of all."""
+
+    @abc.abstractmethod
+    def save_automation_state(self, rule_uuid, board_uuid, values):
+        """Insert or update the state of one (rule, board) pair."""
+
+    @abc.abstractmethod
+    def delete_automation_states(self, rule_uuid, keep_boards=None):
+        """Forget a rule's states, except those of keep_boards."""
+
+    @abc.abstractmethod
+    def create_automation_run(self, values):
+        """Create a run."""
+
+    @abc.abstractmethod
+    def get_automation_run_by_uuid(self, run_uuid):
+        """Return a run, or raise AutomationRunNotFound."""
+
+    @abc.abstractmethod
+    def get_automation_run_list(self, filters=None, limit=None, marker=None,
+                                sort_key=None, sort_dir=None):
+        """Filters: rule_uuid, status (value or list), project_id."""
+
+    @abc.abstractmethod
+    def transition_automation_run(self, run_uuid, from_statuses, values):
+        """Change a run only if still in from_statuses; True if changed."""
+
+    @abc.abstractmethod
+    def add_automation_run_result(self, values):
+        """Record the outcome of one action on one target."""
+
+    @abc.abstractmethod
+    def get_automation_run_results(self, run_uuid):
+        """Results of a run, in action order."""

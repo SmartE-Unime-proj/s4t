@@ -1605,3 +1605,213 @@ class Connection(api.Connection):
             except NoResultFound:
                 raise exception.WebhookNotFound(webhook=webhook_id)
             query.delete()
+
+    # ------------------------------------------------------------------
+    # AUTOMATION api (docs/Automated_Actions.md)
+    # ------------------------------------------------------------------
+
+    # The rule's trigger is stored in column `trigger_spec`, because
+    # TRIGGER is a reserved word in MySQL. Callers always use 'trigger'.
+    @staticmethod
+    def _rule_values(values):
+        values = dict(values)
+        if 'trigger' in values:
+            values['trigger_spec'] = values.pop('trigger')
+        return values
+
+    def create_automation_rule(self, values):
+        values = self._rule_values(values)
+        if 'uuid' not in values:
+            values['uuid'] = uuidutils.generate_uuid()
+        rule = models.AutomationRule()
+        rule.update(values)
+        rule.save()
+        return rule
+
+    def get_automation_rule_by_uuid(self, rule_uuid):
+        try:
+            return model_query(models.AutomationRule).filter_by(
+                uuid=rule_uuid).one()
+        except NoResultFound:
+            raise exception.AutomationRuleNotFound(rule=rule_uuid)
+
+    def get_automation_rule_list(self, filters=None, limit=None, marker=None,
+                                 sort_key=None, sort_dir=None):
+        query = model_query(models.AutomationRule)
+        filters = filters or {}
+        for key in ('project_id', 'owner', 'enabled'):
+            if key in filters:
+                query = query.filter(
+                    getattr(models.AutomationRule, key) == filters[key])
+        return _paginate_query(models.AutomationRule, limit, marker,
+                               sort_key, sort_dir, query)
+
+    def update_automation_rule(self, rule_uuid, values):
+        values = self._rule_values(values)
+        session = get_session()
+        with session.begin():
+            query = model_query(models.AutomationRule, session=session)
+            query = query.filter_by(uuid=rule_uuid)
+            try:
+                ref = query.with_for_update().one()
+            except NoResultFound:
+                raise exception.AutomationRuleNotFound(rule=rule_uuid)
+            ref.update(values)
+        return ref
+
+    def destroy_automation_rule(self, rule_uuid):
+        session = get_session()
+        with session.begin():
+            query = model_query(models.AutomationRule, session=session)
+            query = query.filter_by(uuid=rule_uuid)
+            try:
+                query.one()
+            except NoResultFound:
+                raise exception.AutomationRuleNotFound(rule=rule_uuid)
+            # Children first: SQLite and some MySQL setups do not enforce
+            # ON DELETE CASCADE.
+            run_uuids = [r[0] for r in model_query(
+                models.AutomationRun.uuid, session=session).filter_by(
+                rule_uuid=rule_uuid).all()]
+            if run_uuids:
+                model_query(models.AutomationRunResult, session=session) \
+                    .filter(models.AutomationRunResult.run_uuid.in_(
+                        run_uuids)).delete(synchronize_session=False)
+            model_query(models.AutomationRun, session=session).filter_by(
+                rule_uuid=rule_uuid).delete(synchronize_session=False)
+            model_query(models.AutomationState, session=session).filter_by(
+                rule_uuid=rule_uuid).delete(synchronize_session=False)
+            query.delete(synchronize_session=False)
+
+    def get_automation_states(self, rule_uuid=None):
+        query = model_query(models.AutomationState)
+        if rule_uuid is not None:
+            query = query.filter_by(rule_uuid=rule_uuid)
+        return query.all()
+
+    def save_automation_state(self, rule_uuid, board_uuid, values):
+        """Insert or update the state of one (rule, board) pair."""
+        session = get_session()
+        with session.begin():
+            ref = model_query(models.AutomationState, session=session) \
+                .filter_by(rule_uuid=rule_uuid, board_uuid=board_uuid) \
+                .with_for_update().first()
+            if ref is None:
+                ref = models.AutomationState()
+                ref.update({'rule_uuid': rule_uuid,
+                            'board_uuid': board_uuid})
+                ref.update(values)
+                session.add(ref)
+            else:
+                ref.update(values)
+        return ref
+
+    def delete_automation_states(self, rule_uuid, keep_boards=None):
+        """Forget the states of a rule, except those of `keep_boards`."""
+        session = get_session()
+        with session.begin():
+            query = model_query(models.AutomationState, session=session) \
+                .filter_by(rule_uuid=rule_uuid)
+            if keep_boards:
+                query = query.filter(
+                    ~models.AutomationState.board_uuid.in_(keep_boards))
+            query.delete(synchronize_session=False)
+
+    def create_automation_run(self, values):
+        values = dict(values)
+        if 'uuid' not in values:
+            values['uuid'] = uuidutils.generate_uuid()
+        run = models.AutomationRun()
+        run.update(values)
+        run.save()
+        return run
+
+    def get_automation_run_by_uuid(self, run_uuid):
+        try:
+            return model_query(models.AutomationRun).filter_by(
+                uuid=run_uuid).one()
+        except NoResultFound:
+            raise exception.AutomationRunNotFound(run=run_uuid)
+
+    def get_automation_run_list(self, filters=None, limit=None, marker=None,
+                                sort_key=None, sort_dir=None):
+        """Runs, newest first by default. Filters: rule_uuid, status (a
+        value or a list), project_id (the rule's project), kind,
+        source_board_uuid, created_after (datetime), decided (an operator
+        answered, or nobody did in time), q (text in the run's detail, who
+        decided, or the start of its uuid). `marker`: a run uuid; the page
+        then starts after that run (older ones, newest first)."""
+        query = model_query(models.AutomationRun)
+        filters = filters or {}
+        if filters.get('kind'):
+            query = query.filter(models.AutomationRun.kind == filters['kind'])
+        if filters.get('source_board_uuid'):
+            query = query.filter(models.AutomationRun.source_board_uuid ==
+                                 filters['source_board_uuid'])
+        if filters.get('created_after') is not None:
+            query = query.filter(models.AutomationRun.created_at >=
+                                 filters['created_after'])
+        if filters.get('decided'):
+            query = query.filter(or_(
+                models.AutomationRun.decided_at.isnot(None),
+                models.AutomationRun.status.in_(['expired', 'cancelled'])))
+        if filters.get('q'):
+            # the text is a literal: escape LIKE's own wildcards
+            lit = filters['q'].replace('\\', '\\\\').replace(
+                '%', '\\%').replace('_', '\\_')
+            query = query.filter(or_(
+                models.AutomationRun.detail.like('%' + lit + '%', escape='\\'),
+                models.AutomationRun.decided_by.like('%' + lit + '%',
+                                                     escape='\\'),
+                models.AutomationRun.uuid.like(lit + '%', escape='\\')))
+        if isinstance(marker, str):
+            try:
+                marker = model_query(models.AutomationRun).filter_by(
+                    uuid=marker).one()
+            except NoResultFound:
+                raise exception.AutomationRunNotFound(run=marker)
+        if 'rule_uuid' in filters:
+            query = query.filter(
+                models.AutomationRun.rule_uuid == filters['rule_uuid'])
+        if 'status' in filters:
+            st = filters['status']
+            st = [st] if isinstance(st, str) else list(st)
+            query = query.filter(models.AutomationRun.status.in_(st))
+        if 'project_id' in filters:
+            query = query.join(
+                models.AutomationRule,
+                models.AutomationRule.uuid == models.AutomationRun.rule_uuid
+            ).filter(models.AutomationRule.project_id ==
+                     filters['project_id'])
+        return _paginate_query(models.AutomationRun, limit, marker,
+                               sort_key, sort_dir or 'desc', query)
+
+    def transition_automation_run(self, run_uuid, from_statuses, values):
+        """Atomically change a run only if it is still in one of
+        `from_statuses`. Returns True if this call made the change.
+
+        This is what keeps an operator's approval and the engine's
+        "condition cleared, cancel the request" from both winning.
+        """
+        values = dict(values)
+        values['updated_at'] = timeutils.utcnow()
+        session = get_session()
+        with session.begin():
+            n = model_query(models.AutomationRun, session=session) \
+                .filter(models.AutomationRun.uuid == run_uuid,
+                        models.AutomationRun.status.in_(
+                            list(from_statuses))) \
+                .update(values, synchronize_session=False)
+        return n == 1
+
+    def add_automation_run_result(self, values):
+        res = models.AutomationRunResult()
+        res.update(values)
+        res.save()
+        return res
+
+    def get_automation_run_results(self, run_uuid):
+        return model_query(models.AutomationRunResult).filter_by(
+            run_uuid=run_uuid).order_by(
+            models.AutomationRunResult.action_index,
+            models.AutomationRunResult.id).all()

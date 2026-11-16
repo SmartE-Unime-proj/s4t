@@ -485,3 +485,110 @@ class Webhook(Base):
     last_status_code = Column(Integer, nullable=True)
     last_error = Column(TEXT, nullable=True)
     consecutive_failures = Column(Integer, default=0)
+
+
+# ---------------------------------------------------------------------
+# Automated actions (docs/Automated_Actions.md)
+# ---------------------------------------------------------------------
+
+class AutomationRule(Base):
+    """A rule: watch boards, fire on a condition, run actions.
+
+    `source`, `trigger`, `actions` and `on_clear` hold the JSON documented
+    in iotronic.conductor.automation.engine; they are validated there
+    before they are stored. A rule belongs to a project: every board it
+    names must be in that project.
+    """
+
+    __tablename__ = 'automation_rules'
+    __table_args__ = (
+        schema.UniqueConstraint('uuid', name='uniq_automation_rules0uuid'),
+        table_args())
+    id = Column(Integer, primary_key=True)
+    uuid = Column(String(36))
+    name = Column(String(255), nullable=False)
+    description = Column(TEXT, nullable=True)
+    project_id = Column(String(36), nullable=False)
+    owner = Column(String(36), nullable=False)
+    source = Column(JSONEncodedDict)
+    trigger_spec = Column(JSONEncodedDict)   # API field 'trigger'
+    actions = Column(JSONEncodedList)
+    on_clear = Column(JSONEncodedList)
+    mode = Column(String(10), nullable=False)        # 'auto' | 'confirm'
+    cooldown_seconds = Column(Integer, nullable=False)
+    approval_timeout = Column(Integer, nullable=False)
+    max_targets = Column(Integer, nullable=False)
+    priority = Column(Integer, default=0)
+    enabled = Column(Boolean, default=True)
+
+
+class AutomationState(Base):
+    """Trigger state of one rule on one watched board, so a conductor
+    restart neither forgets a pending wait nor fires twice."""
+
+    __tablename__ = 'automation_states'
+    __table_args__ = (
+        schema.UniqueConstraint('rule_uuid', 'board_uuid',
+                                name='uniq_automation_states0rule0board'),
+        table_args())
+    id = Column(Integer, primary_key=True)
+    rule_uuid = Column(String(36),
+                       ForeignKey('automation_rules.uuid',
+                                  ondelete="CASCADE"),
+                       nullable=False)
+    board_uuid = Column(String(36),
+                        ForeignKey('boards.uuid', ondelete="CASCADE"),
+                        nullable=False)
+    state = Column(String(12), nullable=False)
+    since = Column(DateTime, nullable=True)
+    last_value = Column(String(255), nullable=True)
+    last_seen = Column(DateTime, nullable=True)
+    last_fired_at = Column(DateTime, nullable=True)
+    fire_run_uuid = Column(String(36), nullable=True)
+
+
+class AutomationRun(Base):
+    """One firing (kind 'fire') or one undo (kind 'clear') of a rule."""
+
+    __tablename__ = 'automation_runs'
+    __table_args__ = (
+        schema.UniqueConstraint('uuid', name='uniq_automation_runs0uuid'),
+        schema.Index('idx_automation_runs_status', 'status'),
+        schema.Index('idx_automation_runs_rule', 'rule_uuid', 'id'),
+        table_args())
+    id = Column(Integer, primary_key=True)
+    uuid = Column(String(36))
+    rule_uuid = Column(String(36),
+                       ForeignKey('automation_rules.uuid',
+                                  ondelete="CASCADE"),
+                       nullable=False)
+    # No foreign key: the history of a run outlives a deleted board.
+    source_board_uuid = Column(String(36), nullable=False)
+    kind = Column(String(8), nullable=False)          # 'fire' | 'clear'
+    status = Column(String(20), nullable=False)
+    trigger_snapshot = Column(JSONEncodedDict)
+    fire_run_uuid = Column(String(36), nullable=True)  # for kind 'clear'
+    expires_at = Column(DateTime, nullable=True)
+    decided_by = Column(String(255), nullable=True)
+    decided_at = Column(DateTime, nullable=True)
+    started_at = Column(DateTime, nullable=True)
+    finished_at = Column(DateTime, nullable=True)
+    detail = Column(TEXT, nullable=True)
+
+
+class AutomationRunResult(Base):
+    """The outcome of one action on one target board within a run."""
+
+    __tablename__ = 'automation_run_results'
+    __table_args__ = (
+        schema.Index('idx_automation_run_results_run', 'run_uuid'),
+        table_args())
+    id = Column(Integer, primary_key=True)
+    run_uuid = Column(String(36),
+                      ForeignKey('automation_runs.uuid', ondelete="CASCADE"),
+                      nullable=False)
+    action_index = Column(Integer, nullable=False)
+    action_type = Column(String(20), nullable=False)
+    target_board_uuid = Column(String(36), nullable=False)
+    status = Column(String(10), nullable=False)       # 'ok' | 'failed'
+    detail = Column(TEXT, nullable=True)

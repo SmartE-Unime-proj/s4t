@@ -490,6 +490,10 @@ services:
       # deployment. Both reads are read only.
       # --------------------------------------------------------------
       DASHBOARD_PORT: "${DASHBOARD_PORT:-8891}"
+      # Shadow DLT policy check (internal only, never published). 0 turns it off.
+      DLT_SHADOW_PORT: "${DLT_SHADOW_PORT:-8893}"
+      # Comma-separated IoTronic actions the shadow refuses, to test the 403 path.
+      DLT_SHADOW_DENY_ACTIONS: "${DLT_SHADOW_DENY_ACTIONS:-}"
       DITTO_URL: "http://ditto-nginx:80"
       DITTO_USER: "${DITTO_API_USER:-s4t}"
       DITTO_PASS: "${DITTO_API_PASSWORD:?set DITTO_API_PASSWORD in .env}"

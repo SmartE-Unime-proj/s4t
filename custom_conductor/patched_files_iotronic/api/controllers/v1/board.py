@@ -290,6 +290,27 @@ class BoardAction(base.APIBase):
     parameters = types.jsontype
 
 
+def _board_target(cdict, rpc_board, iot_action):
+    """Policy target for a state-changing operation on one board.
+
+    IoTronic used to pass the caller's own credentials as the target, so no
+    policy check could see which board or which action a request was about.
+    This copy keeps every key the existing rules read (owner, project_id,
+    user_id) and adds the board and the action, so an external oslo.policy
+    ``http:`` check (the DLT gateway) can decide per board and per action.
+    Keystone-role rules ignore the extra keys.
+
+    Callers pass ``dict(cdict)`` as the credentials too: to_policy_values()
+    returns a _DeprecatedPolicyValues mapping, which an http: check cannot
+    serialise to JSON (HTTP 500 before the check is even called).
+    """
+    target = dict(cdict)
+    target['board_uuid'] = rpc_board.uuid
+    target['board_project'] = rpc_board.project
+    target['iot_action'] = iot_action
+    return target
+
+
 class BoardPluginsController(rest.RestController):
     def __init__(self, board_ident):
         self.board_ident = board_ident
@@ -329,17 +350,18 @@ class BoardPluginsController(rest.RestController):
         rpc_board = api_utils.get_rpc_board(self.board_ident)
         rpc_plugin = api_utils.get_rpc_plugin(plugin_ident)
 
-        try:
-            cdict = pecan.request.context.to_policy_values()
-            cdict['owner'] = rpc_board.owner
-            policy.authorize('iot:plugin_action:post', cdict, cdict)
+        cdict = pecan.request.context.to_policy_values()
+        cdict['owner'] = rpc_board.owner
+        policy.authorize('iot:plugin_action:post',
+                         _board_target(cdict, rpc_board,
+                                       PluginAction.action), dict(cdict))
 
-            if not rpc_plugin.public:
-                cdict = pecan.request.context.to_policy_values()
-                cdict['owner'] = rpc_plugin.owner
-                policy.authorize('iot:plugin_action:post', cdict, cdict)
-        except exception:
-            return exception
+        if not rpc_plugin.public:
+            cdict = pecan.request.context.to_policy_values()
+            cdict['owner'] = rpc_plugin.owner
+            policy.authorize('iot:plugin_action:post',
+                             _board_target(cdict, rpc_board,
+                                           PluginAction.action), dict(cdict))
 
         rpc_board.check_if_online()
 
@@ -375,17 +397,18 @@ class BoardPluginsController(rest.RestController):
         rpc_board = api_utils.get_rpc_board(self.board_ident)
         rpc_plugin = api_utils.get_rpc_plugin(Injection.plugin)
 
-        try:
-            cdict = pecan.request.context.to_policy_values()
-            cdict['owner'] = rpc_board.owner
-            policy.authorize('iot:plugin_inject:put', cdict, cdict)
+        cdict = pecan.request.context.to_policy_values()
+        cdict['owner'] = rpc_board.owner
+        policy.authorize('iot:plugin_inject:put',
+                         _board_target(cdict, rpc_board, 'PluginInject'),
+                         dict(cdict))
 
-            if not rpc_plugin.public:
-                cdict = pecan.request.context.to_policy_values()
-                cdict['owner'] = rpc_plugin.owner
-                policy.authorize('iot:plugin_inject:put', cdict, cdict)
-        except exception:
-            return exception
+        if not rpc_plugin.public:
+            cdict = pecan.request.context.to_policy_values()
+            cdict['owner'] = rpc_plugin.owner
+            policy.authorize('iot:plugin_inject:put',
+                             _board_target(cdict, rpc_board, 'PluginInject'),
+                             dict(cdict))
 
         rpc_board.check_if_online()
         result = pecan.request.rpcapi.inject_plugin(pecan.request.context,
@@ -406,7 +429,9 @@ class BoardPluginsController(rest.RestController):
         cdict = pecan.request.context.to_policy_values()
         cdict['owner'] = rpc_board.owner
 
-        policy.authorize('iot:plugin_remove:delete', cdict, cdict)
+        policy.authorize('iot:plugin_remove:delete',
+                         _board_target(cdict, rpc_board, 'PluginRemove'),
+                         dict(cdict))
 
         rpc_board.check_if_online()
         rpc_plugin = api_utils.get_rpc_plugin(plugin_uuid)
@@ -457,13 +482,11 @@ class BoardServicesController(rest.RestController):
         rpc_board = api_utils.get_rpc_board(self.board_ident)
         rpc_service = api_utils.get_rpc_service(service_ident)
 
-        try:
-            cdict = pecan.request.context.to_policy_values()
-            cdict['owner'] = rpc_board.owner
-            policy.authorize('iot:service_action:post', cdict, cdict)
-
-        except exception:
-            return exception
+        cdict = pecan.request.context.to_policy_values()
+        cdict['owner'] = rpc_board.owner
+        policy.authorize('iot:service_action:post',
+                         _board_target(cdict, rpc_board,
+                                       ServiceAction.action), dict(cdict))
 
         # add here the check on force parameter
         rpc_board.check_if_online()
@@ -479,13 +502,11 @@ class BoardServicesController(rest.RestController):
     def restore(self):
         rpc_board = api_utils.get_rpc_board(self.board_ident)
 
-        try:
-            cdict = pecan.request.context.to_policy_values()
-            cdict['owner'] = rpc_board.owner
-            policy.authorize('iot:service_action:post', cdict, cdict)
-
-        except exception:
-            return exception
+        cdict = pecan.request.context.to_policy_values()
+        cdict['owner'] = rpc_board.owner
+        policy.authorize('iot:service_action:post',
+                         _board_target(cdict, rpc_board, 'ServiceRestore'),
+                         dict(cdict))
 
         rpc_board.check_if_online()
 
@@ -951,9 +972,11 @@ class BoardsController(rest.RestController):
         """
         context = pecan.request.context
         cdict = context.to_policy_values()
-        policy.authorize('iot:board:delete', cdict, cdict)
-
         rpc_board = api_utils.get_rpc_board(board_ident)
+        policy.authorize('iot:board:delete',
+                         _board_target(cdict, rpc_board, 'BoardDelete'),
+                         dict(cdict))
+
         pecan.request.rpcapi.destroy_board(pecan.request.context,
                                            rpc_board.uuid)
 
@@ -968,9 +991,10 @@ class BoardsController(rest.RestController):
 
         context = pecan.request.context
         cdict = context.to_policy_values()
-        policy.authorize('iot:board:update', cdict, cdict)
-
         board = api_utils.get_rpc_board(board_ident)
+        policy.authorize('iot:board:update',
+                         _board_target(cdict, board, 'BoardUpdate'), dict(cdict))
+
         val_Board = val_Board.as_dict()
         for key in val_Board:
             try:
@@ -1027,12 +1051,14 @@ class BoardsController(rest.RestController):
 
         context = pecan.request.context
         cdict = context.to_policy_values()
-        policy.authorize('iot:board_action:post', cdict, cdict)
+        rpc_board = api_utils.get_rpc_board(board_ident)
+        policy.authorize('iot:board_action:post',
+                         _board_target(cdict, rpc_board,
+                                       BoardAction.action), dict(cdict))
 
         if not BoardAction.parameters:
             BoardAction.parameters = {}
 
-        rpc_board = api_utils.get_rpc_board(board_ident)
         return pecan.request.rpcapi.action_board(pecan.request.context,
                                                  rpc_board.uuid,
                                                  BoardAction.action,

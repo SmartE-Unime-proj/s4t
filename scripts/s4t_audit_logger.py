@@ -559,6 +559,25 @@ class AuditLogger:
                 LOG.error("dashboard not started, the audit service continues "
                           "normally: %s", exc)
 
+        # Shadow policy check for the DLT integration (test mode).
+        # Same rules as the dashboard: optional, internal network only, and a
+        # failure here never stops the audit service. It answers IoTronic's
+        # oslo.policy http: check until the real DLT gateway exists; switching
+        # is one URL in conf_conductor/policy.json.
+        shadow_port = int(os.environ.get("DLT_SHADOW_PORT", 0))
+        if shadow_port:
+            try:
+                from s4t_dlt_shadow import make_policy_check_app
+                shadow = web.AppRunner(make_policy_check_app())
+                await shadow.setup()
+                await web.TCPSite(shadow, "0.0.0.0", shadow_port).start()
+                LOG.info("DLT shadow policy check listening on :%d (internal "
+                         "network only, POST /authorization/keystone)",
+                         shadow_port)
+            except Exception as exc:
+                LOG.error("DLT shadow policy check not started, the audit "
+                          "service continues normally: %s", exc)
+
         conn = await aio_pika.connect_robust(url)
         async with conn:
             self.channel = await conn.channel()

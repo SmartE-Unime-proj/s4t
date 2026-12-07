@@ -306,6 +306,20 @@ services:
       /bin/bash -c "
       echo '[INFO] Modifico il file keystone.conf con la stringa di connessione';
       sed -i \"s|^connection *=.*|connection = ${DB_CONNECTION_KEYSTONE}|\" /etc/keystone/keystone.conf;
+      # S4T: Keystone CADF notifications for the DLT gateway (identity, role
+      # and login events). OFF by default: oslo.messaging declares the
+      # notifications.info queue itself, so with no consumer it only grows.
+      # Turn on with KEYSTONE_NOTIFICATIONS=on once the s4t-notify-limit
+      # RabbitMQ policy is set (scripts/verify_dlt_integration.sh step 0).
+      # A conf.d file is rewritten or removed on every boot, so keystone.conf
+      # itself is never edited for this.
+      mkdir -p /etc/keystone/keystone.conf.d;
+      if [ \"${KEYSTONE_NOTIFICATIONS:-off}\" = \"on\" ]; then
+        echo '[INFO] S4T: Keystone CADF notifications ON';
+        printf '%s\n' '[DEFAULT]' 'notification_format = cadf' 'notification_opt_out =' '' '[oslo_messaging_notifications]' 'driver = messagingv2' \"transport_url = rabbit://openstack:${RABBIT_PASS}@rabbitmq:5672/\" 'topics = notifications' > /etc/keystone/keystone.conf.d/50-s4t-notifications.conf;
+      else
+        rm -f /etc/keystone/keystone.conf.d/50-s4t-notifications.conf;
+      fi;
       echo '[INFO] Avvio della configurazione Keystone...';
 
       echo '[INFO] Attesa del database Keystone...';

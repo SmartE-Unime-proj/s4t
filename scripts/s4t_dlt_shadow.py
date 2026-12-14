@@ -97,6 +97,7 @@ def summarise(target, creds, rule, allowed, reason):
         "board_uuid": target.get("board_uuid"),
         "board_project": target.get("board_project"),
         "iot_action": target.get("iot_action"),
+        "site_id": target.get("site_id"),
         "user_id": creds.get("user_id"),
         "project_id": creds.get("project_id"),
         "roles": creds.get("roles"),

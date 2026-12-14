@@ -10,3 +10,6 @@ scripts/venv/
 conf_ditto/nginx.htpasswd
 docs/Audit_Logger_Student_Report.md
 docs/*.docx
+vm0_report.txt
+vm*_report.txt
+hedi_vm1_s4t.tgz

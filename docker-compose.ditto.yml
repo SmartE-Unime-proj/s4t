@@ -477,6 +477,8 @@ services:
       AUDIT_OPERATOR_QUEUE: "${AUDIT_OPERATOR_QUEUE:-s4t.audit.ingest}"
       AUDIT_QUEUE: "${AUDIT_QUEUE:-s4t.audit}"
       AUDIT_DB: "/data/audit.db"
+      # Same value as the conductor: stamped on every audit record as site_id.
+      S4T_SITE_ID: "${S4T_SITE_ID:-}"
       AUDIT_API_PORT: "8890"
       # --------------------------------------------------------------
       # The dashboard aggregator, consumed by the IoT Overview panel in

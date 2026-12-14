@@ -494,6 +494,8 @@ services:
     networks:
       - s4t
     environment:
+      # Which site this Stack4Things is (vm1, vm2...): sent to the DLT policy check.
+      S4T_SITE_ID: "${S4T_SITE_ID:-}"
       # Credenziali DB Iotronic
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD2}
       DB_HOST: ${DB_HOST}

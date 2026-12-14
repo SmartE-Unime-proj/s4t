@@ -290,6 +290,25 @@ class BoardAction(base.APIBase):
     parameters = types.jsontype
 
 
+def _site_id():
+    """Which Stack4Things site this IoTronic belongs to (S4T_SITE_ID).
+
+    The DLT gateway serves several sites, each with its own Keystone, so it
+    needs to know which one a policy check comes from. Read from the
+    environment first; under Apache/mod_wsgi the container environment may not
+    reach the app, so /etc/iotronic/s4t_site_id is the fallback. None if unset.
+    """
+    import os
+    value = os.environ.get('S4T_SITE_ID', '').strip()
+    if not value:
+        try:
+            with open('/etc/iotronic/s4t_site_id') as f:
+                value = f.read().strip()
+        except OSError:
+            value = ''
+    return value or None
+
+
 def _board_target(cdict, rpc_board, iot_action):
     """Policy target for a state-changing operation on one board.
 
@@ -308,6 +327,7 @@ def _board_target(cdict, rpc_board, iot_action):
     target['board_uuid'] = rpc_board.uuid
     target['board_project'] = rpc_board.project
     target['iot_action'] = iot_action
+    target['site_id'] = _site_id()
     return target
 
 

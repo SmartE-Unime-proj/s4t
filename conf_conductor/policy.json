@@ -1,10 +1,1 @@
-{
-  "dlt": "http://s4t-audit-logger:8893/authorization/keystone",
-  "iot:board_action:post": "rule:admin_or_owner and rule:dlt",
-  "iot:board:update": "(rule:is_admin or rule:is_admin_iot_project or rule:is_manager_iot_project) and rule:dlt",
-  "iot:board:delete": "(rule:is_admin or rule:is_admin_iot_project or rule:is_manager_iot_project) and rule:dlt",
-  "iot:plugin_action:post": "rule:admin_or_owner and rule:dlt",
-  "iot:plugin_inject:put": "rule:admin_or_owner and rule:dlt",
-  "iot:plugin_remove:delete": "rule:admin_or_owner and rule:dlt",
-  "iot:service_action:post": "rule:admin_or_owner and rule:dlt"
-}
+{}

@@ -62,6 +62,9 @@ from datetime import datetime, timezone
 LOG = logging.getLogger("audit")
 
 SCHEMA_VERSION = "1.0"
+# Which Stack4Things site this logger serves (VM1, VM2, ...). Added to every
+# record so a DLT gateway that collects several sites keeps them apart.
+SITE_ID = os.environ.get("S4T_SITE_ID", "").strip() or None
 
 TELEMETRY_PATH = "/features/telemetry/properties"
 DESIRED_MARKER = "/desiredProperties"
@@ -614,6 +617,8 @@ class AuditLogger:
         # repeated it would drop the evidence it exists to keep.
         async with message.process(requeue=True):
             record = decode(message.body)
+            if record is not None and SITE_ID:
+                record.setdefault("site_id", SITE_ID)
             if record is None:
                 self.dropped += 1
                 LOG.warning("unusable message dropped: %s",

@@ -1,0 +1,58 @@
+# SDIO <-> Eclipse Ditto interface, VM1 variant: the federator is on another VM
+# (SDIO_FEDERATOR_HOST), so there is no local sdio-federator to wait for.
+# Used with docker-compose.sdio-vm1.yml; VM2 uses docker-compose.sdio-ditto.yml.
+#
+# Third overlay, needs the other two:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.ditto.yml \
+#                  -f docker-compose.sdio-vm1.yml -f docker-compose.sdio-ditto-vm1.yml up -d --build
+#
+# Adds s4t-sdio-ditto-bridge, which mirrors the federation into Ditto twins
+# (namespace `sdio`) and executes the channel requests written to their
+# desiredProperties. Twin model: sdio/docs/DITTO_INTERFACE.md.
+
+services:
+  s4t-sdio-ditto-bridge:
+    build:
+      context: .
+      dockerfile: docker/ditto-tools/Dockerfile
+    image: s4t/ditto-tools:local
+    container_name: s4t-sdio-ditto-bridge
+    restart: unless-stopped
+    command: ["s4t_sdio_ditto_bridge.py"]
+    networks:
+      s4t:
+        aliases: [s4t-sdio-ditto-bridge]
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      s4t-ditto-bootstrap:
+        condition: service_completed_successfully
+    environment:
+      SDIO_FEDERATOR_URL: "http://${SDIO_FEDERATOR_HOST:?set SDIO_FEDERATOR_HOST}:7070"
+      SDIO_TOKEN: "${SDIO_TOKEN:-}"
+      DITTO_URL: "http://ditto-nginx:80"
+      DITTO_USER: "${DITTO_API_USER:-s4t}"
+      DITTO_PASS: "${DITTO_API_PASSWORD:?set DITTO_API_PASSWORD in .env}"
+      SDIO_DITTO_NAMESPACE: "${SDIO_DITTO_NAMESPACE:-sdio}"
+      SDIO_DITTO_POLL_SECONDS: "${SDIO_DITTO_POLL_SECONDS:-5}"
+      S4T_AMQP_HOST: "${S4T_AMQP_HOST:-rabbitmq}"
+      S4T_AMQP_USER: "${S4T_AMQP_USER:-openstack}"
+      S4T_AMQP_PASS: "${S4T_AMQP_PASS:-unime}"
+      S4T_AMQP_VHOST: "${S4T_AMQP_VHOST:-/}"
+      AUDIT_OPERATOR_QUEUE: "${AUDIT_OPERATOR_QUEUE:-s4t.audit.ingest}"
+      HEARTBEAT_FILE: /tmp/sdio-ditto-alive
+    healthcheck:
+      test: ["CMD-SHELL",
+             "test -f /tmp/sdio-ditto-alive && [ $$(( $$(date +%s) - $$(stat -c %Y /tmp/sdio-ditto-alive) )) -lt 30 ]"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+    deploy:
+      resources:
+        limits:
+          memory: "${MEM_SDIO_DITTO_BRIDGE:-128m}"
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "3" }

@@ -1,0 +1,326 @@
+{% extends 'base.html' %}
+{% load i18n %}
+
+{% comment %}
+  SDIO Federation: the SuperBrokers of the federation, the topics they can
+  see, the channels (forwarding routes) set up between them, and the controls
+  to request, pause, resume, close and reshape them.
+
+  Same constraints as the Overview: Horizon's Bootstrap 3 plus one inline
+  style block, no new static files, every request same origin with Django's
+  CSRF token. The gateway re-checks identity and role on every change.
+  All text from the federation is inserted with textContent, never as HTML.
+{% endcomment %}
+
+{% block title %}{% trans "SDIO Federation" %}{% endblock %}
+
+{% block page_header %}
+  <hr class="header_rule">
+  <h1>{% trans "SDIO Federation" %}</h1>
+{% endblock page_header %}
+
+{% block main %}
+<style>
+  .sd { --ink:#222; --sub:#6b6b6b; --line:#dcdcdc; --soft:#f5f5f5; --ok:#2e6b30; --warn:#8a5a00;
+        --warnbg:#fcf3df; --bad:#a3302b; --badbg:#f9e3e1; color:var(--ink); }
+  .sd * { box-sizing:border-box; }
+  .sd-mono { font-family:Menlo, Consolas, monospace; font-size:12px; }
+  .sd-sub { color:var(--sub); }
+  .sd-strip { display:flex; flex-wrap:wrap; gap:24px; align-items:center; border:1px solid var(--line);
+              background:#fff; padding:8px 14px; margin-bottom:14px; font-size:13px; }
+  .sd-strip b { font-size:16px; margin-right:4px; }
+  .sd-strip .r { margin-left:auto; }
+  .sd-card { border:1px solid var(--line); background:#fff; margin-bottom:14px; }
+  .sd-card > h4 { margin:0; padding:10px 14px; font-size:14px; font-weight:600; border-bottom:1px solid var(--line);
+                  background:var(--soft); display:flex; align-items:center; gap:8px; }
+  .sd-card > h4 small { font-weight:400; color:var(--sub); }
+  .sd-body { padding:12px 14px; }
+  .sd-banner { padding:9px 14px; margin-bottom:14px; border:1px solid var(--warn); background:var(--warnbg);
+               color:#5a3c00; font-size:13px; }
+  .sd-banner.bad { border-color:var(--bad); background:var(--badbg); color:#6b1e1a; }
+  .sd-banner.ok { border-color:var(--ok); background:#e6f1e6; color:#1f4a21; }
+  .sd-empty { color:var(--sub); padding:6px 0; }
+  .sd-tbl { width:100%; font-size:13px; }
+  .sd-tbl th { font-size:11px; text-transform:uppercase; letter-spacing:.04em; color:var(--sub); font-weight:600;
+               padding:6px 10px 6px 0; border-bottom:1px solid var(--line); text-align:left; }
+  .sd-tbl td { padding:8px 10px 8px 0; border-bottom:1px solid #eee; vertical-align:top; }
+  .sd-st { font-size:12px; white-space:nowrap; }
+  .sd-st.ok { color:var(--ok); } .sd-st.bad { color:var(--bad); font-weight:600; }
+  .sd-st.wait { color:var(--warn); } .sd-st.off { color:var(--sub); }
+  .sd-chip { display:inline-block; font-size:11px; padding:0 6px; border:1px solid var(--line); border-radius:2px;
+             color:var(--sub); white-space:nowrap; }
+  .sd-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(200px,1fr)); gap:10px; }
+  .sd-grid label { display:block; font-size:11px; text-transform:uppercase; letter-spacing:.04em; color:var(--sub);
+                   font-weight:600; margin-bottom:2px; }
+  .sd-grid select, .sd-grid input { width:100%; }
+  .sd-act button { margin-right:4px; }
+</style>
+
+<div class="sd" id="sd">
+  <div id="sd-msg"></div>
+  <div class="sd-strip" id="sd-strip"></div>
+
+  <div class="sd-card">
+    <h4>{% trans "Channels" %} <small>{% trans "forwarding routes between brokers of different domains" %}</small></h4>
+    <div class="sd-body" id="sd-channels"></div>
+  </div>
+
+  <div class="sd-card" id="sd-new-card">
+    <h4>{% trans "Request a channel" %} <small>{% trans "source topic to destination broker and topic" %}</small></h4>
+    <div class="sd-body">
+      <div class="sd-grid">
+        <div><label>{% trans "Source topic" %}</label><input id="f-topic" class="form-control" placeholder="domain1.temperature" list="sd-topics"><datalist id="sd-topics"></datalist></div>
+        <div><label>{% trans "Source SuperBroker (optional)" %}</label><select id="f-src" class="form-control"></select></div>
+        <div><label>{% trans "Destination SuperBroker" %}</label><select id="f-dsb" class="form-control"></select></div>
+        <div><label>{% trans "Destination broker" %}</label><select id="f-dbr" class="form-control"></select></div>
+        <div><label>{% trans "Destination topic" %}</label><input id="f-dtp" class="form-control" placeholder="domain2.temperature"></div>
+      </div>
+      <p class="sd-sub" style="margin:8px 0">{% trans "The destination topic must start with the destination SuperBroker's domain and must not exist yet. A bare source topic is searched for across the federation." %}</p>
+      <button class="btn btn-primary" id="f-create">{% trans "Create channel" %}</button>
+      <button class="btn btn-default" id="f-reshape" title="{% trans 'Move the topic: existing routes of this source topic are paused and this one becomes the active route' %}">{% trans "Reshape (replace existing routes)" %}</button>
+    </div>
+  </div>
+
+  <div class="sd-card">
+    <h4>{% trans "SuperBrokers" %} <small id="sd-sb-sub"></small></h4>
+    <div class="sd-body" id="sd-sbs"></div>
+  </div>
+
+  <div class="sd-card">
+    <h4>{% trans "Topics visible in the federation" %} <small>{% trans "announced by brokers; click one to start a channel" %}</small></h4>
+    <div class="sd-body" id="sd-topics-tbl"></div>
+  </div>
+
+  <div class="sd-card" id="sd-load-card">
+    <h4>{% trans "Destination load and queued deliveries" %} <small>{% trans "a loaded destination makes the SuperBroker queue data instead of delivering it" %}</small></h4>
+    <div class="sd-body">
+      <div id="sd-load"></div>
+      <div class="sd-grid" style="margin-top:10px">
+        <div><label>SuperBroker</label><select id="l-sb" class="form-control"></select></div>
+        <div><label>Broker</label><input id="l-br" class="form-control"></div>
+        <div><label>{% trans "Current load" %}</label><input id="l-cur" type="number" class="form-control" value="0"></div>
+        <div><label>{% trans "Max load" %}</label><input id="l-max" type="number" class="form-control" value="100"></div>
+        <div><label>{% trans "Status" %}</label><select id="l-st" class="form-control"><option>ACTIVE</option><option>DEGRADED</option><option>DOWN</option></select></div>
+      </div>
+      <p style="margin-top:8px">
+        <button class="btn btn-default" id="l-set">{% trans "Set load" %}</button>
+        <button class="btn btn-default" id="l-proc">{% trans "Deliver queued data now" %}</button>
+      </p>
+    </div>
+  </div>
+
+  <div class="sd-card">
+    <h4>{% trans "Recent forwarding events" %}</h4>
+    <div class="sd-body" id="sd-hist"></div>
+  </div>
+</div>
+
+<script>
+(function () {
+  var CFG = {{ config_json|safe }};
+  var CSRF = "{{ csrf_token }}";
+  var $ = function (id) { return document.getElementById(id); };
+  var state = null, busy = false;
+
+  function el(tag, attrs, kids) {
+    var e = document.createElement(tag), k;
+    for (k in (attrs || {})) {
+      if (k === "text") e.textContent = attrs[k];
+      else if (k === "cls") e.className = attrs[k];
+      else if (k.indexOf("on") === 0) e.addEventListener(k.slice(2), attrs[k]);
+      else e.setAttribute(k, attrs[k]);
+    }
+    (kids || []).forEach(function (c) { if (c != null) e.appendChild(typeof c === "object" ? c : document.createTextNode(String(c))); });
+    return e;
+  }
+  function clear(n) { while (n.firstChild) n.removeChild(n.firstChild); return n; }
+  function table(head, rows, empty) {
+    if (!rows.length) return el("div", {cls: "sd-empty", text: empty});
+    return el("table", {cls: "sd-tbl"}, [
+      el("thead", {}, [el("tr", {}, head.map(function (h) { return el("th", {text: h}); }))]),
+      el("tbody", {}, rows)]);
+  }
+  function td(x, cls) { return el("td", cls ? {cls: cls} : {}, [x == null ? "" : x]); }
+  function chip(state) {
+    var cls = {active: "ok", paused: "wait", requested: "wait", failed: "bad", orphaned: "bad", closed: "off"}[state] || "off";
+    return el("span", {cls: "sd-st " + cls, text: state});
+  }
+  function say(text, kind) {
+    var m = clear($("sd-msg"));
+    if (text) m.appendChild(el("div", {cls: "sd-banner " + (kind || "")}, [text]));
+  }
+
+  function call(method, path, body) {
+    return fetch(CFG.base + path, {
+      method: method, credentials: "same-origin",
+      headers: {"X-CSRFToken": CSRF, "Content-Type": "application/json", "Accept": "application/json"},
+      body: body ? JSON.stringify(body) : undefined
+    }).then(function (r) {
+      return r.json().catch(function () { return {error: "unreadable answer (HTTP " + r.status + ")"}; })
+        .then(function (d) { return {ok: r.ok, status: r.status, data: d}; });
+    });
+  }
+  function why(res) {
+    var d = res.data || {};
+    return d.detail ? (d.error + ": " + d.detail) : (d.error || d.result || ("HTTP " + res.status));
+  }
+
+  function sbStates() { return (state && state.superbroker_states) || []; }
+  function sbNames() { return (state && state.superbrokers || []).map(function (s) { return s.name; }); }
+  function fillSelect(sel, values, keep, blank) {
+    var cur = sel.value;
+    clear(sel);
+    if (blank) sel.appendChild(el("option", {value: "", text: blank}));
+    values.forEach(function (v) { sel.appendChild(el("option", {value: v, text: v})); });
+    if (cur && (values.indexOf(cur) >= 0 || (blank && cur === ""))) sel.value = cur;
+  }
+  function brokersOf(sbName) {
+    var s = sbStates().filter(function (x) { return x.name === sbName; })[0];
+    return s ? (s.brokers || []).map(function (b) { return b.name; }) : [];
+  }
+
+  function render() {
+    if (!state) return;
+    var chans = state.channels || [], sbs = state.superbrokers || [];
+    var n = function (st) { return chans.filter(function (c) { return c.state === st; }).length; };
+    var pend = 0;
+    sbStates().forEach(function (s) { pend += (s.pending && s.pending.PENDING) || 0; });
+    var up = sbs.filter(function (s) { return s.reachable; }).length;
+    var strip = clear($("sd-strip"));
+    [[up + "/" + sbs.length, "SuperBrokers up"], [n("active"), "active"], [n("paused"), "paused"],
+     [n("failed") + n("orphaned"), "failed / orphaned"], [pend, "queued"]].forEach(function (p) {
+      strip.appendChild(el("span", {}, [el("b", {text: String(p[0])}), p[1]]));
+    });
+    strip.appendChild(el("span", {cls: "r sd-sub", text: new Date().toLocaleTimeString()}));
+
+    // channels
+    var rows = chans.filter(function (c) { return c.state !== "closed"; }).map(function (c) {
+      var live = c.live || {};
+      var acts = el("td", {cls: "sd-act"});
+      if (CFG.can_write) {
+        if (c.state === "active") acts.appendChild(el("button", {cls: "btn btn-xs btn-default", text: "Pause", onclick: act(c, "pause")}));
+        if (c.state === "paused") acts.appendChild(el("button", {cls: "btn btn-xs btn-default", text: "Resume", onclick: act(c, "resume")}));
+        acts.appendChild(el("button", {cls: "btn btn-xs btn-danger", text: "Close", onclick: act(c, "close")}));
+      }
+      return el("tr", {}, [
+        el("td", {}, [el("span", {cls: "sd-mono", text: c.channel_id})]),
+        el("td", {}, [el("span", {cls: "sd-mono", text: (c.src_sb || "?") + " / " + c.topic})]),
+        el("td", {}, [el("span", {cls: "sd-mono", text: c.dest_sb + " / " + c.dest_broker + " / " + c.dest_topic})]),
+        el("td", {}, [chip(c.state), c.detail && c.state === "failed" ? el("div", {cls: "sd-sub", text: c.detail}) : null]),
+        td(live.delivered != null ? live.delivered + " delivered, " + live.queued + " queued" : ""),
+        td((c.origin || "") + (c.requested_by ? " / " + c.requested_by : "")),
+        acts]);
+    });
+    clear($("sd-channels")).appendChild(table(
+      ["Channel", "Source", "Destination", "State", "Traffic", "Origin", ""], rows, "No channels yet."));
+
+    // superbrokers
+    clear($("sd-sbs")).appendChild(table(
+      ["Name", "Domain", "Address", "State", "Brokers", "Topics", "Routes"],
+      sbStates().map(function (s) {
+        return el("tr", {}, [td(s.name), td(s.domain), el("td", {}, [el("span", {cls: "sd-mono", text: s.ip})]),
+          el("td", {}, [el("span", {cls: "sd-st " + (s.reachable ? "ok" : "bad"), text: s.reachable ? "up" : "unreachable"}),
+                        s.error ? el("div", {cls: "sd-sub", text: s.error}) : null]),
+          td((s.brokers || []).length), td((s.topics || []).length), td((s.routes || []).length)]);
+      }), "No SuperBroker has registered yet."));
+
+    // topics
+    var trs = [];
+    sbStates().forEach(function (s) {
+      (s.topics || []).forEach(function (t) {
+        trs.push(el("tr", {style: "cursor:pointer", onclick: function () {
+          $("f-topic").value = t.topic; $("f-src").value = s.name; $("f-topic").focus();
+        }}, [el("td", {}, [el("span", {cls: "sd-mono", text: t.topic})]), td(t.broker_name), td(s.name)]));
+      });
+    });
+    clear($("sd-topics-tbl")).appendChild(table(["Topic", "Broker", "SuperBroker"], trs,
+      "No topics yet. A topic appears when something publishes to <domain>.<name> on a broker."));
+    var dl = clear($("sd-topics"));
+    sbStates().forEach(function (s) { (s.topics || []).forEach(function (t) { dl.appendChild(el("option", {value: t.topic})); }); });
+
+    // form selects
+    fillSelect($("f-src"), sbNames(), true, "(auto)");
+    fillSelect($("f-dsb"), sbNames());
+    fillSelect($("f-dbr"), brokersOf($("f-dsb").value));
+    fillSelect($("l-sb"), sbNames());
+
+    // load
+    var lrows = [];
+    sbStates().forEach(function (s) {
+      (s.broker_load || []).forEach(function (l) {
+        lrows.push(el("tr", {}, [td(s.name), td(l.broker_name), td(l.current_load + " / " + l.max_load), td(l.status)]));
+      });
+    });
+    clear($("sd-load")).appendChild(table(["SuperBroker", "Broker", "Load", "Status"], lrows,
+      "No load information: data is delivered straight away."));
+
+    // history
+    var hrows = [];
+    sbStates().forEach(function (s) {
+      (s.history || []).slice(0, 15).forEach(function (h) {
+        hrows.push(el("tr", {}, [td(String(h.created_at || "").replace("T", " ").slice(0, 19)), td(s.name),
+          el("td", {}, [el("span", {cls: "sd-mono", text: h.mapping})]), td(h.event_type)]));
+      });
+    });
+    hrows.sort(function (a, b) { return a.firstChild.textContent < b.firstChild.textContent ? 1 : -1; });
+    clear($("sd-hist")).appendChild(table(["Time", "SuperBroker", "Mapping", "Event"], hrows.slice(0, 30), "Nothing forwarded yet."));
+
+    if (!CFG.can_write) {
+      ["sd-new-card", "sd-load-card"].forEach(function (id) { $(id).style.display = "none"; });
+    }
+  }
+
+  function act(c, verb) {
+    return function () {
+      if (verb === "close" && !window.confirm("Close channel " + c.channel_id + "? The route is removed from the SuperBroker.")) return;
+      call("POST", "channels/" + c.channel_id + "/" + verb + "/").then(function (r) {
+        say(r.ok ? "Channel " + c.channel_id + ": " + verb + " done." : "Could not " + verb + ": " + why(r), r.ok ? "ok" : "bad");
+        refresh();
+      });
+    };
+  }
+
+  function formBody() {
+    return {topic: $("f-topic").value.trim(), src_sb: $("f-src").value, dest_sb: $("f-dsb").value,
+            dest_broker: $("f-dbr").value, dest_topic: $("f-dtp").value.trim()};
+  }
+  $("f-dsb").addEventListener("change", function () { fillSelect($("f-dbr"), brokersOf($("f-dsb").value)); });
+  $("f-create").addEventListener("click", function () {
+    call("POST", "channels/create/", formBody()).then(function (r) {
+      say(r.ok ? "Channel created: " + r.data.channel_id : "Request refused: " + why(r), r.ok ? "ok" : "bad");
+      refresh();
+    });
+  });
+  $("f-reshape").addEventListener("click", function () {
+    call("POST", "reshape/", formBody()).then(function (r) {
+      say(r.ok ? "Flow reshaped; new channel " + r.data.channel_id : "Reshape refused: " + why(r), r.ok ? "ok" : "bad");
+      refresh();
+    });
+  });
+  $("l-set").addEventListener("click", function () {
+    call("POST", "load/", {sb: $("l-sb").value, broker: $("l-br").value.trim(),
+      current_load: parseInt($("l-cur").value || "0", 10), max_load: parseInt($("l-max").value || "100", 10),
+      status: $("l-st").value}).then(function (r) {
+      say(r.ok ? "Load updated." : "Could not set load: " + why(r), r.ok ? "ok" : "bad"); refresh();
+    });
+  });
+  $("l-proc").addEventListener("click", function () {
+    call("POST", "pending/", {}).then(function (r) {
+      say(r.ok ? "Queued deliveries processed." : "Could not process: " + why(r), r.ok ? "ok" : "bad"); refresh();
+    });
+  });
+
+  function refresh() {
+    if (busy) return;
+    busy = true;
+    call("GET", "overview/").then(function (r) {
+      busy = false;
+      if (r.ok) { state = r.data; render(); }
+      else say("Cannot read the federation: " + why(r), "bad");
+    }).catch(function (e) { busy = false; say("Cannot read the federation: " + e, "bad"); });
+  }
+  refresh();
+  setInterval(refresh, 5000);
+})();
+</script>
+{% endblock %}

@@ -57,6 +57,10 @@ def _move_overview_first():
         if "iot_automation" in group.panels:
             group.panels.remove("iot_automation")
             group.panels.insert(1, "iot_automation")
+        # SDIO Federation, when installed, follows Automated Actions.
+        if "iot_sdio" in group.panels:
+            group.panels.remove("iot_sdio")
+            group.panels.insert(min(2, len(group.panels)), "iot_sdio")
     except Exception as exc:
         LOG.warning("sidebar_order: could not reorder the IoT sidebar: %s", exc)
 

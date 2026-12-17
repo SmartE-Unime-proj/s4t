@@ -1,0 +1,19 @@
+With discovery
+==============================
+topic=test.oncounter
+srcSBName=i dont know
+destSBName=SB3
+destBrokerName=Broker1D3
+destTopic=domain3.test.oncounter
+
+
+
+
+
+Without Discovery
+=====================
+topic=test.oncounter
+srcSBName=i dont know
+destSBName=SB3
+destBrokerName=Broker1D3
+destTopic=domain3.test.oncounter

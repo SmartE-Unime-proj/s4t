@@ -597,3 +597,11 @@ For production, consider:
 
 © 2025 MDSLab, University of Messina  
 *Feel free to modify or extend this guide for your organization’s needs.*
+
+
+## SDIO federation
+
+The Serverless Pub/Sub federation (SDIO) is integrated as an overlay. See
+`sdio/README.md`; the Ditto interface is in `sdio/docs/DITTO_INTERFACE.md`.
+
+    docker compose -f docker-compose.yml -f docker-compose.sdio.yml up -d --build

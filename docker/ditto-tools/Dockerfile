@@ -33,6 +33,8 @@ COPY scripts/s4t_audit_proxy.py ./
 COPY scripts/s4t_dashboard.py ./
 COPY scripts/s4t_dlt_shadow.py ./
 COPY scripts/s4t_twin_api.py ./
+COPY scripts/s4t_sdio_gateway.py ./
+COPY scripts/s4t_sdio_ditto_bridge.py ./
 # stage D adds:
 # COPY scripts/s4t_predictor.py ./
 RUN chmod +x *.py

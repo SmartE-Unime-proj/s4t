@@ -30,9 +30,33 @@ WHAT IT ALLOWS
     GET    /twin/<uuid>/status            any valid token
     POST   /twin/<uuid>/desired           write role + allow list
     DELETE /twin/<uuid>/desired/<prop>    write role
+    POST   /twin/<uuid>/prediction        prediction role
+    GET    /sites/<site>/markers/<family>/<tag>   any valid token
 
 Nothing else. In particular it never touches `properties` (the device owns
 those), attributes (the provisioner owns those) or policies.
+
+The token is read from `X-Auth-Token` or, for clients that only speak
+bearer tokens, from `Authorization: Bearer <keystone token>`.
+
+PREDICTIONS
+-----------
+A prediction model writes its output to the twin's `prediction` feature.
+Each write REPLACES the whole prediction (a snapshot, so nothing stale
+lingers) and this service stamps it with `written_at`. The twin keeps only
+the latest one; every write, with its values, is in the audit log as
+`prediction.write`, which is where the history lives.
+
+MARKERS (SHORT IDS)
+-------------------
+Each board has a short numeric ID printed on the machine as an AprilTag
+(family tag36h11). MariaDB holds the binding (table board_markers) and the
+provisioner copies it to the twin as attributes/marker. The markers route
+turns a scanned tag into the board uuid, following the BeastTagXR device
+service contract (marker resolution, schema_version 1), including its error
+body: {"error": {"code", "message", "retryable", "correlation_id"}}.
+`site_id` must equal S4T_SITE_ID; while S4T_SITE_ID is empty, any site_id
+is accepted and echoed back.
 
 THE ALLOW LIST
 --------------
@@ -85,6 +109,14 @@ UUID_RE = re.compile(
 # conservative alphabet: no slash, no dot, no whitespace.
 PROP_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
 FEATURE = "telemetry"
+PREDICTION_FEATURE = "prediction"
+PREDICTION_MAX_PROPERTIES = 32
+PREDICTION_MAX_STRING = 256
+MARKER_FAMILY = "tag36h11"
+MARKER_SCHEMA_VERSION = 1
+# BeastTagXR contract, section 3.1.
+MARKER_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}\Z")
+MARKER_TAG_MAX = 2147483647
 
 
 # =========================================================================
@@ -251,16 +283,126 @@ def property_status(desired, reported, set_at, now, timeout):
     return rows
 
 
+def token_from_headers(headers):
+    """The Keystone token: X-Auth-Token, else `Authorization: Bearer <t>`."""
+    tok = (headers.get("X-Auth-Token") or "").strip()
+    if tok:
+        return tok
+    auth = (headers.get("Authorization") or "").strip()
+    scheme, _, rest = auth.partition(" ")
+    if scheme.lower() == "bearer" and rest.strip():
+        return rest.strip()
+    return None
+
+
+def validate_prediction(props):
+    """(clean, errors) for one prediction write. All or nothing, like
+    validate_properties, but with no allow list: the model owns its output.
+    Values are scalars, because the twin is read by dashboards and glasses,
+    not by the model."""
+    if not isinstance(props, dict) or not props:
+        return {}, {"properties": "must be a non-empty object"}
+    if len(props) > PREDICTION_MAX_PROPERTIES:
+        return {}, {"properties": "at most %d properties" % PREDICTION_MAX_PROPERTIES}
+    errors = {}
+    for name, value in props.items():
+        if not isinstance(name, str) or not PROP_RE.match(name):
+            errors[str(name)] = "is not a valid property name"
+        elif name == "written_at":
+            errors[name] = "is set by the service"
+        elif isinstance(value, bool):
+            pass
+        elif isinstance(value, (int, float)):
+            if not math.isfinite(value):
+                errors[name] = "must be a finite number"
+        elif isinstance(value, str):
+            if len(value) > PREDICTION_MAX_STRING:
+                errors[name] = "is too long"
+        else:
+            errors[name] = "must be a boolean, a number or a string"
+    return ({} if errors else dict(props)), errors
+
+
+def marker_error(status, code, message, retryable=False, correlation_id=None):
+    """(status, body) in the BeastTagXR error shape (contract 3.4)."""
+    return status, {"error": {"code": code, "message": message[:256],
+                              "retryable": bool(retryable),
+                              "correlation_id": correlation_id}}
+
+
+def parse_marker_request(site_id, family, tag_id, configured_site):
+    """(tag_id as int, None) or (None, (status, body)). Pure."""
+    if not MARKER_SEGMENT_RE.match(site_id or "") \
+            or not MARKER_SEGMENT_RE.match(family or ""):
+        return None, marker_error(400, "invalid_request",
+                                  "site_id and family must match [A-Za-z0-9._-]{1,64}")
+    if not re.match(r"^[0-9]{1,10}\Z", tag_id or "") or int(tag_id) > MARKER_TAG_MAX:
+        return None, marker_error(400, "invalid_request",
+                                  "tag_id must be an integer from 0 to %d" % MARKER_TAG_MAX)
+    if configured_site and site_id != configured_site:
+        return None, marker_error(404, "marker_not_found",
+                                  "No marker %s/%s at site %s" % (family, tag_id, site_id))
+    if family != MARKER_FAMILY:
+        return None, marker_error(404, "marker_not_found",
+                                  "Only family %s is used" % MARKER_FAMILY)
+    return int(tag_id), None
+
+
+def pick_marker_thing(items, family, tag_id):
+    """The one live twin bound to this tag: (thing, None) or (None, error).
+    Orphaned twins (board deleted) never resolve."""
+    live = []
+    for item in items or []:
+        attrs = item.get("attributes") or {}
+        marker = attrs.get("marker") or {}
+        if (attrs.get("provisioning") or {}).get("orphaned"):
+            continue
+        if marker.get("family") == family and marker.get("tagId") == tag_id:
+            live.append(item)
+    if not live:
+        return None, marker_error(404, "marker_not_found",
+                                  "No device is bound to %s %d" % (family, tag_id))
+    if len(live) > 1:
+        return None, marker_error(500, "internal_error",
+                                  "Tag %s %d is bound to more than one device"
+                                  % (family, tag_id))
+    return live[0], None
+
+
+def marker_response(site_id, family, tag_id, thing):
+    """The 200 body (contract 4.1)."""
+    marker = (thing.get("attributes") or {}).get("marker") or {}
+    return {"schema_version": MARKER_SCHEMA_VERSION,
+            "site_id": site_id, "family": family, "tag_id": tag_id,
+            "device_id": thing["thingId"].split(":", 1)[-1],
+            "binding_version": int(marker.get("bindingVersion") or 0)}
+
+
 def build_twin_record(user, project, board_uuid, machine_name, verb, detail,
-                      status, correlation_id, automation=None):
+                      status, correlation_id, automation=None, kind="desired"):
     """One operator write -> one audit record, minus the sequence.
 
     `machine_action` is `desired.set` or `desired.clear`, with actor `human`.
     The twin layer will log the same change a second time as `desired.set`
     with actor `unknown`; `correlation_id` joins the two.
     """
-    action = "desired." + verb
+    action = kind + "." + verb
     outcome = "success" if 200 <= int(status) < 400 else "failure"
+    if kind == PREDICTION_FEATURE:
+        target = "/features/%s/properties" % PREDICTION_FEATURE
+        # A model writing through its own Keystone account: a service, not
+        # a person at a screen.
+        actor = {"type": "service", "id": None, "name": user, "project": project}
+        source = "twin-api"
+    else:
+        target = "/features/%s/desiredProperties" % FEATURE
+        actor = ({"type": "automation", "id": automation.get("run"),
+                  "name": automation.get("rule"), "project": project,
+                  "via": user}
+                 if automation else
+                 {"type": "human", "id": None, "name": user,
+                  "project": project})
+        source = "automation" if automation else "horizon"
     return {
         "schema_version": SCHEMA_VERSION,
         "event_id": str(uuid.uuid4()),
@@ -268,19 +410,14 @@ def build_twin_record(user, project, board_uuid, machine_name, verb, detail,
         "operator_name": user,
         "machine_name": machine_name or board_uuid,
         "machine_action": action,
-        "actor": ({"type": "automation", "id": automation.get("run"),
-                   "name": automation.get("rule"), "project": project,
-                   "via": user}
-                  if automation else
-                  {"type": "human", "id": None, "name": user,
-                   "project": project}),
+        "actor": actor,
         "machine": {"id": board_uuid, "name": machine_name or board_uuid,
                     "namespace": None},
         "action": {"verb": verb,
-                   "target": "/features/%s/desiredProperties" % FEATURE,
+                   "target": target,
                    "detail": detail, "outcome": outcome,
                    "status_code": int(status)},
-        "source": "automation" if automation else "horizon",
+        "source": source,
         "twin_revision": None,
         "correlation_id": correlation_id,
     }
@@ -355,6 +492,8 @@ class TwinApi:
         self.validator = TokenValidator(opts.keystone_url, opts.token_cache_ttl)
         self.write_roles = parse_roles(opts.write_roles)
         self.read_roles = parse_roles(opts.read_roles)
+        self.predict_roles = parse_roles(opts.predict_roles)
+        self.site_id = (opts.site_id or "").strip()
         self.set_at = {}            # (board_uuid, prop) -> epoch seconds
         self.channel = None
         self.session = None
@@ -379,22 +518,27 @@ class TwinApi:
         url = "%s/api/2/things/%s" % (self.o.ditto_url, self.thing_id(board_uuid))
         async with self.session.get(
                 url, auth=self.ditto_auth(),
-                params={"fields": "thingId,attributes,features/%s,_revision" % FEATURE},
+                params={"fields": "thingId,attributes,features/%s,features/%s,_revision"
+                                  % (FEATURE, PREDICTION_FEATURE)},
                 timeout=aiohttp.ClientTimeout(total=self.o.timeout)) as r:
             if r.status != 200:
                 return r.status, None
             return 200, await r.json()
 
-    async def who(self, request, need_write):
-        """(identity, error response). Exactly one of the two is None."""
+    async def who(self, request, need_write, roles=None):
+        """(identity, error response). Exactly one of the two is None.
+        `roles` overrides the role set (the prediction route has its own)."""
         from aiohttp import web
         ident = await self.validator.validate(
-            self.session, request.headers.get("X-Auth-Token"))
+            self.session, token_from_headers(request.headers))
         if not ident:
             return None, web.json_response(
                 {"error": "a valid Keystone token is required"}, status=401)
-        needed = self.write_roles if need_write else self.read_roles
-        if needed and not has_role(ident["roles"], needed):
+        needed = roles if roles is not None else (
+            self.write_roles if need_write else self.read_roles)
+        if (need_write or needed) and not has_role(ident["roles"], needed):
+            # An empty WRITE list admits nobody, as the startup warning
+            # says; an empty READ list admits any valid token.
             return None, web.json_response(
                 {"error": "role required: one of %s" % ", ".join(sorted(needed))},
                 status=403)
@@ -469,6 +613,9 @@ class TwinApi:
             "allowed": rules,
             "can_write": has_role(ident["roles"], self.write_roles),
             "confirm_timeout": self.o.confirm_timeout,
+            "prediction": ((thing.get("features") or {}).get(PREDICTION_FEATURE)
+                           or {}).get("properties") or {},
+            "marker": attrs.get("marker"),
         })
 
     async def set_desired(self, request):
@@ -610,6 +757,118 @@ class TwinApi:
         return web.json_response({"ok": True, "correlation_id": cid,
                                   "property": prop})
 
+    async def set_prediction(self, request):
+        import aiohttp
+        from aiohttp import web
+        board = request.match_info["uuid"]
+        if not is_board_uuid(board):
+            return web.json_response({"error": "not a board uuid"}, status=400)
+        ident, err = await self.who(request, need_write=True,
+                                    roles=self.predict_roles)
+        if err is not None:
+            return err
+        if self.o.fail_closed and not self.audit_ready():
+            return web.json_response(
+                {"error": "refused: the audit log cannot record it right now"},
+                status=503)
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "body must be JSON"}, status=400)
+        props = (body or {}).get("properties") if isinstance(body, dict) else None
+        clean, errors = validate_prediction(props)
+        if errors:
+            return web.json_response({"error": "refused", "details": errors},
+                                     status=422)
+        try:
+            code, thing = await self.get_thing(board)
+        except Exception as exc:
+            return web.json_response({"error": "twin layer unreachable: %s" % exc},
+                                     status=502)
+        if thing is None:
+            return web.json_response({"error": "no twin for this board"},
+                                     status=404 if code == 404 else 502)
+        attrs = thing.get("attributes") or {}
+        clean["written_at"] = now_iso()
+        cid = str(uuid.uuid4())
+        # PUT the whole feature: the write is a snapshot, so a key the model
+        # stopped sending does not linger, and a twin created before the
+        # prediction feature existed gets it here.
+        url = "%s/api/2/things/%s/features/%s" % (
+            self.o.ditto_url, self.thing_id(board), PREDICTION_FEATURE)
+        try:
+            async with self.session.put(
+                    url, auth=self.ditto_auth(),
+                    data=json.dumps({"properties": clean}),
+                    headers={"Content-Type": "application/json",
+                             "correlation-id": cid},
+                    timeout=aiohttp.ClientTimeout(total=self.o.timeout)) as r:
+                status = r.status
+                text = (await r.text())[:300]
+        except Exception as exc:
+            return web.json_response({"error": "twin layer unreachable: %s" % exc},
+                                     status=502)
+        ok = 200 <= status < 300
+        await self.record(build_twin_record(
+            ident["user"], ident["project"], board, attrs.get("boardName"), "write",
+            {"properties": clean}, status, cid, kind=PREDICTION_FEATURE))
+        LOG.info("prediction.write %s by %s -> %s", board, ident["user"], status)
+        if not ok:
+            return web.json_response(
+                {"error": "twin layer refused the change (%s)" % status,
+                 "detail": text}, status=502)
+        return web.json_response({"ok": True, "correlation_id": cid,
+                                  "properties": clean})
+
+    async def resolve_marker(self, request):
+        """BeastTagXR marker resolution: a scanned tag -> the board uuid."""
+        import aiohttp
+        from aiohttp import web
+
+        def reply(pair):
+            status, body = pair
+            if body.get("error") is not None:
+                body["error"]["correlation_id"] = cid
+            return web.json_response(body, status=status)
+
+        cid = str(uuid.uuid4())
+        m = request.match_info
+        tag_id, err = parse_marker_request(m["site_id"], m["family"], m["tag_id"],
+                                           self.site_id)
+        if err is not None and err[0] == 400:
+            return reply(err)
+        ident = await self.validator.validate(self.session,
+                                              token_from_headers(request.headers))
+        if not ident:
+            return reply(marker_error(401, "unauthenticated",
+                                      "A valid Keystone token is required"))
+        if self.read_roles and not has_role(ident["roles"], self.read_roles):
+            return reply(marker_error(403, "forbidden",
+                                      "Not authorized to resolve markers"))
+        if err is not None:
+            return reply(err)
+        rql = 'and(eq(attributes/marker/family,"%s"),eq(attributes/marker/tagId,%d))' % (
+            MARKER_FAMILY, tag_id)
+        try:
+            async with self.session.get(
+                    "%s/api/2/search/things" % self.o.ditto_url, auth=self.ditto_auth(),
+                    params={"namespaces": self.o.ditto_namespace, "filter": rql,
+                            "fields": "thingId,attributes/marker,attributes/provisioning",
+                            "option": "size(5)"},
+                    timeout=aiohttp.ClientTimeout(total=self.o.timeout)) as r:
+                if r.status != 200:
+                    return reply(marker_error(502, "unavailable",
+                                              "Twin search answered %s" % r.status, True))
+                found = await r.json()
+        except Exception as exc:
+            return reply(marker_error(502, "unavailable",
+                                      "Twin search unreachable: %s" % exc, True))
+        thing, err = pick_marker_thing((found or {}).get("items"), MARKER_FAMILY, tag_id)
+        if err is not None:
+            return reply(err)
+        return web.json_response(marker_response(m["site_id"], m["family"], tag_id,
+                                                 thing))
+
     # ---- lifecycle -------------------------------------------------------
     async def connect_amqp(self):
         """Keep trying in the background. The service answers reads, and in
@@ -652,12 +911,16 @@ class TwinApi:
         app.router.add_get("/twin/{uuid}/status", self.status)
         app.router.add_post("/twin/{uuid}/desired", self.set_desired)
         app.router.add_delete("/twin/{uuid}/desired/{prop}", self.clear_desired)
+        app.router.add_post("/twin/{uuid}/prediction", self.set_prediction)
+        app.router.add_get("/sites/{site_id}/markers/{family}/{tag_id}",
+                           self.resolve_marker)
         runner = web.AppRunner(app)
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", self.o.port).start()
-        LOG.info("listening on :%d; ditto=%s write_roles=%s allowlist=%s",
-                 self.o.port, self.o.ditto_url, sorted(self.write_roles),
-                 self.o.allowlist)
+        LOG.info("listening on :%d; ditto=%s write_roles=%s predict_roles=%s "
+                 "site=%s allowlist=%s", self.o.port, self.o.ditto_url,
+                 sorted(self.write_roles), sorted(self.predict_roles),
+                 self.site_id or "(any)", self.o.allowlist)
         if not self.write_roles:
             LOG.warning("TWIN_WRITE_ROLES is empty: every write will be refused")
         asyncio.ensure_future(self.connect_amqp())
@@ -676,6 +939,11 @@ def build_parser():
                    help="comma separated; a writer needs at least one")
     p.add_argument("--read-roles", default=e("TWIN_READ_ROLES", ""),
                    help="comma separated; empty means any valid token")
+    p.add_argument("--predict-roles", default=e("TWIN_PREDICT_ROLES",
+                                                "admin,twin_predictor"),
+                   help="comma separated; who may write predictions")
+    p.add_argument("--site-id", default=e("S4T_SITE_ID", ""),
+                   help="this site's id for marker lookups; empty accepts any")
     p.add_argument("--allowlist", default=e("TWIN_ALLOWLIST",
                                             "/etc/s4t/twin_allowlist.json"))
     p.add_argument("--confirm-timeout", type=float,

@@ -34,6 +34,22 @@ target namespace, and handles all three CRUD directions:
   board changed  -> PATCH only the board derived attributes
   board removed  -> mark the twin orphaned, or delete it with --allow-delete
 
+It also gives every board a short ID (a "marker"): a number printed on the
+machine as an AprilTag of family tag36h11, which the smart-glasses client
+reads and resolves through the Twin API. The number lives in MariaDB, in the
+board_markers table (migration a7b8c9d0e1f2), where AUTO_INCREMENT hands it
+out, so two boards can never share one. Each pass:
+
+  board without a row  -> INSERT a row; MariaDB picks the next number
+  board deleted        -> set retired_at; the row and its number are kept,
+                          so the number is never given to another machine
+  every board          -> copy the binding to the twin as attributes/marker
+
+MariaDB is the source of truth: a twin whose marker differs is overwritten,
+and a twin whose board has no marker loses it. If the table does not exist
+yet (the conductor has not run the migration), markers are skipped and the
+rest of the pass runs as before.
+
 SAFETY PROPERTIES
 -----------------
   * Updates never touch `features`, so live telemetry, predictions and
@@ -97,6 +113,12 @@ OWNED_ATTRIBUTES = (
     "boardName", "boardType", "fleet", "status", "owner",
     "project", "mobile", "lrVersion", "extra", "provisioning",
 )
+
+
+# Short IDs. tag36h11 has 587 codes, 0 to 586. AUTO_INCREMENT starts at 1,
+# so tag 0 is never used and there are 586 numbers to give out.
+MARKER_FAMILY = "tag36h11"
+MARKER_MAX_TAG = 586
 
 
 # --------------------------------------------------------------------------
@@ -180,21 +202,139 @@ BOARD_QUERY = (
 )
 
 
-def load_boards_from_db(host, port, user, password, database):
+def connect_db(host, port, user, password, database):
     try:
         import pymysql
     except ImportError:
         raise SystemExit("pymysql is required: pip install pymysql "
                          "(or use --boards-json to run without a database)")
-    con = pymysql.connect(host=host, port=port, user=user,
-                          password=password, database=database)
+    return pymysql.connect(host=host, port=port, user=user,
+                           password=password, database=database)
+
+
+def _rows(cur):
+    cols = [c[0] for c in cur.description]
+    return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+
+def load_boards(con):
+    with con.cursor() as cur:
+        cur.execute(BOARD_QUERY)
+        return _rows(cur)
+
+
+def load_boards_from_db(host, port, user, password, database):
+    con = connect_db(host, port, user, password, database)
     try:
-        with con.cursor() as cur:
-            cur.execute(BOARD_QUERY)
-            cols = [c[0] for c in cur.description]
-            return [dict(zip(cols, row)) for row in cur.fetchall()]
+        return load_boards(con)
     finally:
         con.close()
+
+
+# --------------------------------------------------------------------------
+# Short IDs (board_markers)
+# --------------------------------------------------------------------------
+MARKER_QUERY = ("SELECT tag_id, family, board_uuid, binding_version, retired_at "
+                "FROM board_markers")
+
+
+def plan_markers(board_uuids, rows):
+    """What to change in board_markers. Pure, so it is unit tested.
+
+    Returns (to_create, to_retire, to_restore), each a sorted list of board
+    uuids: boards with no row, active rows whose board is gone, and retired
+    rows whose board is back (same uuid, so the same machine).
+    """
+    board_uuids = set(board_uuids)
+    by_board = {r["board_uuid"]: r for r in rows}
+    to_create = sorted(u for u in board_uuids if u not in by_board)
+    to_retire = sorted(u for u, r in by_board.items()
+                       if u not in board_uuids and r.get("retired_at") is None)
+    to_restore = sorted(u for u, r in by_board.items()
+                        if u in board_uuids and r.get("retired_at") is not None)
+    return to_create, to_retire, to_restore
+
+
+def marker_attribute(row):
+    """One board_markers row as the twin's attributes/marker."""
+    return {"family": row["family"], "tagId": int(row["tag_id"]),
+            "bindingVersion": int(row["binding_version"] or 0)}
+
+
+def active_markers(rows):
+    """{board_uuid: attributes/marker} for every row that is not retired."""
+    return {r["board_uuid"]: marker_attribute(r) for r in rows
+            if r.get("retired_at") is None}
+
+
+def sync_markers(con, board_uuids, dry_run=False):
+    """Bring board_markers in line with the boards, then return the active
+    bindings as {board_uuid: attributes/marker}.
+
+    Returns None when the table does not exist yet, so the caller leaves
+    every twin's marker alone instead of removing them all.
+    """
+    import pymysql
+    try:
+        with con.cursor() as cur:
+            cur.execute(MARKER_QUERY)
+            rows = _rows(cur)
+    except pymysql.err.ProgrammingError as exc:
+        if exc.args and exc.args[0] == 1146:          # ER_NO_SUCH_TABLE
+            LOG.warning("board_markers does not exist yet (the conductor has "
+                        "not run migration a7b8c9d0e1f2): short IDs skipped")
+            return None
+        raise
+
+    create, retire, restore = plan_markers(board_uuids, rows)
+    if dry_run:
+        for u in create:
+            LOG.info("DRY RUN would give %s a %s tag", u, MARKER_FAMILY)
+        for u in retire:
+            LOG.info("DRY RUN would retire the tag of %s", u)
+        for u in restore:
+            LOG.info("DRY RUN would restore the tag of %s", u)
+        return active_markers(rows)
+    if not (create or retire or restore):
+        return active_markers(rows)
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    with con.cursor() as cur:
+        for u in retire:
+            cur.execute("UPDATE board_markers SET retired_at = %s, updated_at = %s "
+                        "WHERE board_uuid = %s AND retired_at IS NULL", (now, now, u))
+            LOG.info("retired  tag of %s (board gone, number kept)", u)
+        for u in restore:
+            cur.execute("UPDATE board_markers SET retired_at = NULL, updated_at = %s "
+                        "WHERE board_uuid = %s", (now, u))
+            LOG.info("restored tag of %s (board is back)", u)
+        for u in create:
+            cur.execute("SELECT COALESCE(MAX(tag_id), 0) FROM board_markers")
+            if cur.fetchone()[0] >= MARKER_MAX_TAG:
+                LOG.error("NO %s tag left for %s: all %d are used", MARKER_FAMILY,
+                          u, MARKER_MAX_TAG)
+                continue
+            try:
+                cur.execute("INSERT INTO board_markers (family, board_uuid, "
+                            "binding_version, created_at, updated_at) "
+                            "VALUES (%s, %s, 0, %s, %s)", (MARKER_FAMILY, u, now, now))
+            except pymysql.err.IntegrityError:
+                # Another writer tagged this board between our read and now.
+                LOG.info("raced    tag of %s, already created", u)
+                continue
+            tag = cur.lastrowid
+            if tag > MARKER_MAX_TAG:
+                # AUTO_INCREMENT skipped past the last code (gaps after failed
+                # inserts). Do not keep a number no AprilTag can print.
+                cur.execute("DELETE FROM board_markers WHERE tag_id = %s", (tag,))
+                LOG.error("NO %s tag left for %s: next number %d is past %d",
+                          MARKER_FAMILY, u, tag, MARKER_MAX_TAG)
+                continue
+            LOG.info("tagged   %s as %s %d", u, MARKER_FAMILY, tag)
+        cur.execute(MARKER_QUERY)
+        rows = _rows(cur)
+    con.commit()
+    return active_markers(rows)
 
 
 def load_boards_from_json(path):
@@ -227,9 +367,14 @@ def _iso(value):
     return value.isoformat()
 
 
-def board_attributes(board, tier):
-    """The attributes this tool owns, derived from one board row."""
-    return {
+def board_attributes(board, tier, markers=None):
+    """The attributes this tool owns, derived from one board row.
+
+    `markers` is {board_uuid: attributes/marker} from MariaDB, or None when
+    short IDs are not available. Only when it is a dict does the result carry
+    "marker", possibly None, which a merge patch turns into "remove it".
+    """
+    attrs = {
         "boardName": board.get("name"),
         "boardType": board.get("type"),
         "fleet": board.get("fleet"),
@@ -247,11 +392,16 @@ def board_attributes(board, tier):
         },
         "tier": tier,
     }
+    if markers is not None:
+        attrs["marker"] = markers.get(board.get("uuid"))
+    return attrs
 
 
-def new_twin_body(board, policy_id, tier):
+def new_twin_body(board, policy_id, tier, markers=None):
     """Full twin shape, used only on creation."""
-    attrs = board_attributes(board, tier)
+    attrs = board_attributes(board, tier, markers)
+    if attrs.get("marker") is None:
+        attrs.pop("marker", None)
     attrs["pipeline"] = {"version": 1, "stages": []}
     return {
         "policyId": policy_id,
@@ -290,6 +440,10 @@ def attributes_differ(desired, current):
             continue
         if desired.get(key) != current.get(key):
             return True
+    # The marker is compared only when it was looked up: without the table,
+    # whatever the twin carries is left alone.
+    if "marker" in desired and desired["marker"] != current.get("marker"):
+        return True
     return desired.get("tier") != current.get("tier")
 
 
@@ -350,7 +504,7 @@ class Counts:
                 f"failed={self.failed}")
 
 
-def reconcile(ditto, boards, opts):
+def reconcile(ditto, boards, opts, markers=None):
     c = Counts()
     ns = opts.namespace
     twins = ditto.list_twins(ns)
@@ -358,6 +512,7 @@ def reconcile(ditto, boards, opts):
              len(boards), len(twins), ns)
 
     seen = set()
+    all_boards = {b.get("uuid") for b in boards if b.get("uuid")}
     for board in boards:
         uuid = board.get("uuid")
         if not uuid:
@@ -369,7 +524,8 @@ def reconcile(ditto, boards, opts):
         path = f"/api/2/things/{urllib.parse.quote(thing_id)}"
 
         if thing_id not in twins:
-            status, body = ditto.put(path, new_twin_body(board, opts.policy, opts.tier),
+            status, body = ditto.put(path, new_twin_body(board, opts.policy, opts.tier,
+                                                         markers),
                                      headers={"If-None-Match": "*"})
             if status in (200, 201, 204):
                 LOG.info("created  %s (%s)", thing_id, board.get("name"))
@@ -387,7 +543,7 @@ def reconcile(ditto, boards, opts):
                 continue
 
         current = twins[thing_id]
-        desired = board_attributes(board, opts.tier)
+        desired = board_attributes(board, opts.tier, markers)
 
         if opts.repair_policies:
             actual_policy = current.get("policyId")
@@ -436,6 +592,19 @@ def reconcile(ditto, boards, opts):
             LOG.info("ignoring %s, not provisioned by this tool", thing_id)
             continue
         path = f"/api/2/things/{urllib.parse.quote(thing_id)}"
+
+        board_gone = thing_id.split(":", 1)[-1] not in all_boards
+        if markers is not None and board_gone and attrs.get("marker") is not None \
+                and not opts.allow_delete:
+            # Its board is gone and its tag retired: a scan must not find it.
+            status, body = ditto.patch(f"{path}/attributes", {"marker": None},
+                                       headers={"if-equal": "skip"})
+            if status in (200, 204):
+                LOG.info("untagged %s, board no longer in IoTronic", thing_id)
+            else:
+                LOG.error("FAILED to remove the marker of %s (%s): %s", thing_id,
+                          status, json.dumps(body)[:200])
+                c.failed += 1
 
         if opts.allow_delete:
             status, body = ditto.delete(path)
@@ -536,10 +705,25 @@ def main(argv=None):
         return 1
 
     def one_pass():
-        boards = (load_boards_from_json(opts.boards_json) if opts.boards_json
-                  else load_boards_from_db(opts.db_host, opts.db_port, opts.db_user,
-                                           opts.db_pass, opts.db_name))
-        counts = reconcile(ditto, boards, opts)
+        markers, marker_failed = None, 0
+        if opts.boards_json:
+            boards = load_boards_from_json(opts.boards_json)
+        else:
+            con = connect_db(opts.db_host, opts.db_port, opts.db_user,
+                             opts.db_pass, opts.db_name)
+            try:
+                boards = load_boards(con)
+                try:
+                    markers = sync_markers(con, [b["uuid"] for b in boards
+                                                 if b.get("uuid")], opts.dry_run)
+                except Exception as exc:
+                    # A marker fault must not stop the twins being synced.
+                    LOG.error("short IDs failed this pass: %s", exc)
+                    markers, marker_failed = None, 1
+            finally:
+                con.close()
+        counts = reconcile(ditto, boards, opts, markers)
+        counts.failed += marker_failed
         level = logging.ERROR if counts.failed else logging.INFO
         LOG.log(level, "pass complete: %s", counts.summary())
         return counts

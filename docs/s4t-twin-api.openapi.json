@@ -1,0 +1,1314 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "S4T Twin API",
+    "version": "1.1.0",
+    "description": "Digital twin read and write service of the Stack4Things deployment (service s4t-twin-api, source scripts/s4t_twin_api.py). Reads a board's twin from Eclipse Ditto and writes desired values to it. Authenticate with a Keystone v3 token: POST /v3/auth/tokens on Keystone (port 5001), then send the X-Subject-Token value as X-Auth-Token here (or as Authorization: Bearer). Version 1.1 adds prediction writes and marker (short ID) lookup."
+  },
+  "servers": [
+    {
+      "url": "http://{host}:8892",
+      "description": "No host port is published yet; the host will be given separately.",
+      "variables": {
+        "host": {
+          "default": "twin-api-host"
+        }
+      }
+    }
+  ],
+  "tags": [
+    {
+      "name": "health"
+    },
+    {
+      "name": "twin"
+    },
+    {
+      "name": "prediction"
+    },
+    {
+      "name": "markers"
+    }
+  ],
+  "paths": {
+    "/health": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "operationId": "getHealth",
+        "summary": "Liveness and audit counters",
+        "security": [],
+        "description": "No token needed. `ok` is always true when the service answers. `audit_queue` false means writes are not being recorded in the audit log right now.",
+        "responses": {
+          "200": {
+            "description": "Service is up",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                },
+                "example": {
+                  "ok": true,
+                  "audit_queue": true,
+                  "writes": 12,
+                  "records": 14,
+                  "record_failures": 0
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/twin/{uuid}/status": {
+      "get": {
+        "tags": [
+          "twin"
+        ],
+        "operationId": "getTwinStatus",
+        "summary": "Reported, desired and convergence per property",
+        "parameters": [
+          {
+            "name": "uuid",
+            "in": "path",
+            "required": true,
+            "description": "Board UUID (lowercase or uppercase hex, 8-4-4-4-12). Board names are not accepted.",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Twin state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TwinStatus"
+                },
+                "example": {
+                  "uuid": "3f8a1c52-7d0e-4b6a-9e21-5c4d8b7a0f13",
+                  "name": "cnc-mill-01",
+                  "board_type": "gateway",
+                  "profile": "cnc_mill",
+                  "revision": 412,
+                  "reported": {
+                    "run": true,
+                    "mode": "auto",
+                    "spindle_speed_setpoint_rpm": 1500,
+                    "coolant_on": true
+                  },
+                  "desired": {
+                    "spindle_speed_setpoint_rpm": 1800
+                  },
+                  "properties": [
+                    {
+                      "property": "spindle_speed_setpoint_rpm",
+                      "desired": 1800,
+                      "reported": 1500,
+                      "has_reported": true,
+                      "state": "pending",
+                      "pending_seconds": 12.4
+                    }
+                  ],
+                  "allowed": {
+                    "spindle_speed_setpoint_rpm": {
+                      "type": "integer",
+                      "min": 800,
+                      "max": 3000,
+                      "unit": "rpm",
+                      "description": "Spindle speed setpoint."
+                    }
+                  },
+                  "can_write": false,
+                  "confirm_timeout": 60.0,
+                  "prediction": {
+                    "failure_risk": 0.82,
+                    "failure_type": "TWF",
+                    "written_at": "2026-12-19T14:21:45.481Z"
+                  },
+                  "marker": {
+                    "family": "tag36h11",
+                    "tagId": 12,
+                    "bindingVersion": 0
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not a board UUID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "not a board uuid"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "a valid Keystone token is required"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Token lacks a read role (only when TWIN_READ_ROLES is set; empty by default)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "role required: one of reader"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No twin for this board",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "no twin for this board"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Ditto unreachable or answered an unexpected status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "twin layer unreachable: ..."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/twin/{uuid}/desired": {
+      "post": {
+        "tags": [
+          "twin"
+        ],
+        "operationId": "setDesired",
+        "summary": "Set one or more desired values",
+        "description": "All or nothing: every property must be in `allowed` from the status response, with the right type and inside its range, or nothing is written. Needs a write role (default: admin). After a 200, poll the status route until the property's state is converged.",
+        "parameters": [
+          {
+            "name": "uuid",
+            "in": "path",
+            "required": true,
+            "description": "Board UUID (lowercase or uppercase hex, 8-4-4-4-12). Board names are not accepted.",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetDesiredRequest"
+              },
+              "example": {
+                "properties": {
+                  "spindle_speed_setpoint_rpm": 1800
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Written to the twin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SetDesiredResponse"
+                },
+                "example": {
+                  "ok": true,
+                  "correlation_id": "6b1e0f3a-2c4d-4e8f-9a1b-3c5d7e9f1a2b",
+                  "properties": {
+                    "spindle_speed_setpoint_rpm": 1800
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not a board UUID, or body is not JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "body must be JSON"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "a valid Keystone token is required"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Token lacks a write role",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "role required: one of admin"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No twin for this board",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "no twin for this board"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The device has never reported, so the twin has no telemetry feature yet",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "this twin has no telemetry feature yet: ..."
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Refused by the allow list; nothing written",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Refused"
+                },
+                "example": {
+                  "error": "refused",
+                  "details": {
+                    "spindle_speed_setpoint_rpm": "must be at most 3000"
+                  }
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Ditto unreachable or refused the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "twin layer refused the change (400)",
+                  "detail": "..."
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Audit log unavailable and the service runs fail-closed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "refused: the audit log cannot record it right now"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/twin/{uuid}/desired/{property}": {
+      "delete": {
+        "tags": [
+          "twin"
+        ],
+        "operationId": "clearDesired",
+        "summary": "Clear one desired value",
+        "description": "Withdraws a desired value. Works for any property, on the allow list or not. Needs a write role.",
+        "parameters": [
+          {
+            "name": "uuid",
+            "in": "path",
+            "required": true,
+            "description": "Board UUID (lowercase or uppercase hex, 8-4-4-4-12). Board names are not accepted.",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+            }
+          },
+          {
+            "name": "property",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cleared",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClearDesiredResponse"
+                },
+                "example": {
+                  "ok": true,
+                  "correlation_id": "6b1e0f3a-2c4d-4e8f-9a1b-3c5d7e9f1a2b",
+                  "property": "spindle_speed_setpoint_rpm"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not a board UUID or not a valid property name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "not a valid property name"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "a valid Keystone token is required"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Token lacks a write role",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "role required: one of admin"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Nothing desired for this property",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "nothing desired for spindle_speed_setpoint_rpm"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Ditto unreachable or refused the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "twin layer refused the change (500)"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Audit log unavailable and the service runs fail-closed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "refused: the audit log cannot record it right now"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/twin/{uuid}/prediction": {
+      "post": {
+        "tags": [
+          "prediction"
+        ],
+        "operationId": "writePrediction",
+        "summary": "Write the latest prediction for a board",
+        "description": "Replaces the twin's whole prediction with these properties and adds written_at. Needs a token with a prediction role (default admin or twin_predictor). The twin keeps only the latest prediction; every write, with its values, is kept in the audit log as prediction.write.",
+        "parameters": [
+          {
+            "name": "uuid",
+            "in": "path",
+            "required": true,
+            "description": "Board UUID (lowercase or uppercase hex, 8-4-4-4-12). Board names are not accepted.",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PredictionRequest"
+              },
+              "example": {
+                "properties": {
+                  "failure_risk": 0.82,
+                  "failure_type": "TWF",
+                  "tool_life_remaining_min": 14.5
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PredictionResponse"
+                },
+                "example": {
+                  "ok": true,
+                  "correlation_id": "f700e2bb-2e37-4c8f-a945-430dedc5a2c3",
+                  "properties": {
+                    "failure_risk": 0.82,
+                    "failure_type": "TWF",
+                    "tool_life_remaining_min": 14.5,
+                    "written_at": "2026-12-19T14:21:45.481Z"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not a board UUID, or body is not JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "body must be JSON"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "a valid Keystone token is required"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Token lacks a prediction role",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "role required: one of admin, twin_predictor"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No twin for this board",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "no twin for this board"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Refused; nothing written",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Refused"
+                },
+                "example": {
+                  "error": "refused",
+                  "details": {
+                    "x": "must be a boolean, a number or a string"
+                  }
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Ditto unreachable or refused the write",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "twin layer unreachable: ..."
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Audit log unavailable and the service runs fail-closed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "refused: the audit log cannot record it right now"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/sites/{site_id}/markers/{family}/{tag_id}": {
+      "get": {
+        "tags": [
+          "markers"
+        ],
+        "operationId": "resolveMarker",
+        "summary": "Resolve a scanned tag to its board",
+        "description": "BeastTagXR marker resolution (schema_version 1). Only family tag36h11 is used. site_id must equal the site's S4T_SITE_ID; while that is unset, any site_id is accepted and echoed. Errors use the BeastTagXR error object.",
+        "parameters": [
+          {
+            "name": "site_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._-]{1,64}$"
+            }
+          },
+          {
+            "name": "family",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._-]{1,64}$"
+            },
+            "example": "tag36h11"
+          },
+          {
+            "name": "tag_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647
+            },
+            "example": 12
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Resolved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MarkerResolution"
+                },
+                "example": {
+                  "schema_version": 1,
+                  "site_id": "vm1",
+                  "family": "tag36h11",
+                  "tag_id": 12,
+                  "device_id": "3f8a1c52-7d0e-4b6a-9e21-5c4d8b7a0f13",
+                  "binding_version": 0
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed site_id, family or tag_id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MarkerError"
+                },
+                "example": {
+                  "error": {
+                    "code": "invalid_request",
+                    "message": "tag_id must be an integer from 0 to 2147483647",
+                    "retryable": false,
+                    "correlation_id": "b4f207dc-4b7a-4b7f-9b17-20ebb0ea4c3f"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MarkerError"
+                },
+                "example": {
+                  "error": {
+                    "code": "unauthenticated",
+                    "message": "A valid Keystone token is required",
+                    "retryable": false,
+                    "correlation_id": "b4f207dc-4b7a-4b7f-9b17-20ebb0ea4c3f"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Token lacks a read role (only when read roles are set)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MarkerError"
+                },
+                "example": {
+                  "error": {
+                    "code": "forbidden",
+                    "message": "Not authorized to resolve markers",
+                    "retryable": false,
+                    "correlation_id": "b4f207dc-4b7a-4b7f-9b17-20ebb0ea4c3f"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No live board bound to this tag, another site, or another family",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MarkerError"
+                },
+                "example": {
+                  "error": {
+                    "code": "marker_not_found",
+                    "message": "No device is bound to tag36h11 99",
+                    "retryable": false,
+                    "correlation_id": "b4f207dc-4b7a-4b7f-9b17-20ebb0ea4c3f"
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The tag is bound to more than one board",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MarkerError"
+                },
+                "example": {
+                  "error": {
+                    "code": "internal_error",
+                    "message": "Tag tag36h11 12 is bound to more than one device",
+                    "retryable": false,
+                    "correlation_id": "b4f207dc-4b7a-4b7f-9b17-20ebb0ea4c3f"
+                  }
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Twin search unreachable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MarkerError"
+                },
+                "example": {
+                  "error": {
+                    "code": "unavailable",
+                    "message": "Twin search unreachable: ...",
+                    "retryable": true,
+                    "correlation_id": "b4f207dc-4b7a-4b7f-9b17-20ebb0ea4c3f"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "security": [
+    {
+      "keystoneToken": []
+    },
+    {
+      "bearerToken": []
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "bearerToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "The same Keystone token, sent as Authorization: Bearer <token>."
+      },
+      "keystoneToken": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Auth-Token",
+        "description": "Keystone v3 token (the X-Subject-Token header of POST /v3/auth/tokens). Validated against Keystone on each call, cached up to 60 s. Get a new token on 401."
+      }
+    },
+    "schemas": {
+      "Health": {
+        "type": "object",
+        "required": [
+          "ok",
+          "audit_queue",
+          "writes",
+          "records",
+          "record_failures"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "description": "Always true when the service answers."
+          },
+          "audit_queue": {
+            "type": "boolean",
+            "description": "True when the audit queue (RabbitMQ) is connected and writes can be recorded."
+          },
+          "writes": {
+            "type": "integer",
+            "description": "Successful desired-value writes since start."
+          },
+          "records": {
+            "type": "integer",
+            "description": "Audit records queued since start."
+          },
+          "record_failures": {
+            "type": "integer",
+            "description": "Audit records that could not be queued since start."
+          }
+        }
+      },
+      "TwinStatus": {
+        "type": "object",
+        "required": [
+          "uuid",
+          "name",
+          "board_type",
+          "profile",
+          "revision",
+          "reported",
+          "desired",
+          "properties",
+          "allowed",
+          "can_write",
+          "confirm_timeout"
+        ],
+        "properties": {
+          "uuid": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Board UUID, as requested."
+          },
+          "name": {
+            "type": "string",
+            "nullable": true,
+            "description": "Board name (twin attribute boardName)."
+          },
+          "board_type": {
+            "type": "string",
+            "nullable": true,
+            "description": "Board type (twin attribute boardType)."
+          },
+          "profile": {
+            "type": "string",
+            "nullable": true,
+            "description": "Machine profile (twin attribute machine.profile), e.g. cnc_mill. Null for a plain board."
+          },
+          "revision": {
+            "type": "integer",
+            "nullable": true,
+            "description": "Ditto revision of the twin; grows on every change."
+          },
+          "reported": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "What the device reports now: property name to value. Contents depend on the device."
+          },
+          "desired": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Values an operator or automation asked for: property name to value."
+          },
+          "properties": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PropertyStatus"
+            },
+            "description": "One row per desired property, sorted by name. Empty when nothing is desired."
+          },
+          "allowed": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/AllowRule"
+            },
+            "description": "Properties this board accepts as desired values, with their rules."
+          },
+          "can_write": {
+            "type": "boolean",
+            "description": "Whether the caller's token may set or clear desired values."
+          },
+          "confirm_timeout": {
+            "type": "number",
+            "description": "Seconds after which an unmatched desired value is reported as unconfirmed (default 60)."
+          },
+          "prediction": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "The latest prediction written for this board, with written_at. Empty when none."
+          },
+          "marker": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Marker"
+              }
+            ],
+            "nullable": true,
+            "description": "The board's short ID (printed tag). Null until assigned."
+          }
+        }
+      },
+      "Marker": {
+        "type": "object",
+        "required": [
+          "family",
+          "tagId",
+          "bindingVersion"
+        ],
+        "properties": {
+          "family": {
+            "type": "string",
+            "enum": [
+              "tag36h11"
+            ]
+          },
+          "tagId": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 586
+          },
+          "bindingVersion": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "PredictionRequest": {
+        "type": "object",
+        "required": [
+          "properties"
+        ],
+        "properties": {
+          "properties": {
+            "type": "object",
+            "minProperties": 1,
+            "maxProperties": 32,
+            "additionalProperties": {
+              "oneOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "string",
+                  "maxLength": 256
+                }
+              ]
+            },
+            "description": "Property name to value. Names match ^[A-Za-z_][A-Za-z0-9_]{0,63}$; written_at is reserved. Replaces the whole previous prediction."
+          }
+        }
+      },
+      "PredictionResponse": {
+        "type": "object",
+        "required": [
+          "ok",
+          "correlation_id",
+          "properties"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "enum": [
+              true
+            ]
+          },
+          "correlation_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Links the write to its audit record."
+          },
+          "properties": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "What was stored, with written_at added."
+          }
+        }
+      },
+      "MarkerResolution": {
+        "type": "object",
+        "required": [
+          "schema_version",
+          "site_id",
+          "family",
+          "tag_id",
+          "device_id",
+          "binding_version"
+        ],
+        "properties": {
+          "schema_version": {
+            "type": "integer",
+            "enum": [
+              1
+            ]
+          },
+          "site_id": {
+            "type": "string",
+            "description": "As requested."
+          },
+          "family": {
+            "type": "string",
+            "description": "As requested."
+          },
+          "tag_id": {
+            "type": "integer",
+            "description": "As requested."
+          },
+          "device_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The board UUID; use it with /twin/{uuid}/status."
+          },
+          "binding_version": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "MarkerError": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": [
+              "code",
+              "message"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "invalid_request",
+                  "unauthenticated",
+                  "forbidden",
+                  "marker_not_found",
+                  "internal_error",
+                  "unavailable"
+                ]
+              },
+              "message": {
+                "type": "string",
+                "maxLength": 256
+              },
+              "retryable": {
+                "type": "boolean"
+              },
+              "correlation_id": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "PropertyStatus": {
+        "type": "object",
+        "required": [
+          "property",
+          "desired",
+          "reported",
+          "has_reported",
+          "state",
+          "pending_seconds"
+        ],
+        "properties": {
+          "property": {
+            "type": "string"
+          },
+          "desired": {
+            "description": "Any JSON value: boolean, integer, number or string, depending on the property.",
+            "nullable": true
+          },
+          "reported": {
+            "description": "Reported value, or null when the device has not reported this property.",
+            "nullable": true
+          },
+          "has_reported": {
+            "type": "boolean",
+            "description": "Whether the device has reported this property at all."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "converged",
+              "pending",
+              "unconfirmed"
+            ],
+            "description": "converged: reported equals desired. pending: not yet, set less than confirm_timeout ago, or age unknown (service restarted). unconfirmed: not yet, set longer ago than confirm_timeout."
+          },
+          "pending_seconds": {
+            "type": "number",
+            "nullable": true,
+            "description": "Seconds since the value was set. Null when converged or when the age is unknown."
+          }
+        }
+      },
+      "AllowRule": {
+        "type": "object",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "boolean",
+              "integer",
+              "number",
+              "string"
+            ]
+          },
+          "min": {
+            "type": "number",
+            "description": "Lowest allowed value (integer and number)."
+          },
+          "max": {
+            "type": "number",
+            "description": "Highest allowed value (integer and number)."
+          },
+          "enum": {
+            "type": "array",
+            "items": {},
+            "description": "The only allowed values."
+          },
+          "max_length": {
+            "type": "integer",
+            "description": "Longest allowed string (default 256)."
+          },
+          "unit": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          }
+        }
+      },
+      "SetDesiredRequest": {
+        "type": "object",
+        "required": [
+          "properties"
+        ],
+        "properties": {
+          "properties": {
+            "type": "object",
+            "minProperties": 1,
+            "additionalProperties": true,
+            "description": "Property name to desired value. Names match ^[A-Za-z_][A-Za-z0-9_]{0,63}$."
+          }
+        }
+      },
+      "SetDesiredResponse": {
+        "type": "object",
+        "required": [
+          "ok",
+          "correlation_id",
+          "properties"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "enum": [
+              true
+            ]
+          },
+          "correlation_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Links this write to its audit record and Ditto event."
+          },
+          "properties": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "The values written."
+          }
+        }
+      },
+      "ClearDesiredResponse": {
+        "type": "object",
+        "required": [
+          "ok",
+          "correlation_id",
+          "property"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "enum": [
+              true
+            ]
+          },
+          "correlation_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "property": {
+            "type": "string"
+          }
+        }
+      },
+      "Refused": {
+        "type": "object",
+        "required": [
+          "error",
+          "details"
+        ],
+        "properties": {
+          "error": {
+            "type": "string",
+            "enum": [
+              "refused"
+            ]
+          },
+          "details": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Property name to reason."
+          }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string",
+            "description": "Ditto's answer, only on some 502s."
+          }
+        }
+      }
+    }
+  }
+}

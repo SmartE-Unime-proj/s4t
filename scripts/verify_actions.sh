@@ -10,6 +10,8 @@
 #   * T2 REBOOTS LR_BOARD, and only when you also set RUN_REBOOT=1.
 #   * T4 sets fan_on on TWIN_BOARD and clears it again afterwards. Name a
 #     board driven by s4t_mock_board.py, never a real machine.
+#   * T9 writes a test prediction to TWIN_BOARD, replacing any prediction a
+#     model wrote there. T10 only reads.
 #   * T3, with RUN_REBOOT=1, asks the conductor to reboot LR_BOARD as a
 #     NON-admin user. It should be refused; if the conductor's policy allows
 #     it, the board WILL reboot, which is exactly what T3 exists to find.
@@ -89,6 +91,8 @@ python3 scripts/test_twin_api.py >/dev/null 2>&1 && ok "twin service unit tests 
   || no "twin service unit tests fail" "python3 scripts/test_twin_api.py"
 python3 scripts/test_audit_vocabulary.py >/dev/null 2>&1 && ok "audit vocabulary tests pass" \
   || no "audit vocabulary tests fail" "python3 scripts/test_audit_vocabulary.py"
+python3 scripts/test_provisioner_markers.py >/dev/null 2>&1 && ok "short ID (marker) unit tests pass" \
+  || no "short ID unit tests fail" "python3 scripts/test_provisioner_markers.py"
 
 ADMIN_TOKEN=$(docker exec keystone sh -c 'openstack token issue -f value -c id' 2>/dev/null | tr -d '\r\n')
 [ -n "$ADMIN_TOKEN" ] || void "no admin token" "the openstack CLI lives in the keystone container"
@@ -146,6 +150,61 @@ else
     [ "$(code_of "$R")" = "200" ] && ok "desired fan_on cleared again" \
       || no "clearing gave $(code_of "$R")" "$(body_of "$R")"
   fi
+fi
+
+head_ "T9. A prediction is written, read back, and refused without the role"
+if [ -z "$TWIN_BOARD" ] || [ -z "$ADMIN_TOKEN" ]; then
+  void "TWIN_BOARD not set"
+else
+  R=$(incall POST "$TWIN/twin/$TWIN_BOARD/prediction" "$ADMIN_TOKEN" '{"properties":{"verify_risk":0.42,"verify_label":"test"}}')
+  if [ "$(code_of "$R")" != "200" ]; then
+    no "writing a prediction gave $(code_of "$R")" "$(body_of "$R")"
+  else
+    ok "prediction accepted"
+    GOT=$(incall GET "$TWIN/twin/$TWIN_BOARD/status" "$ADMIN_TOKEN" | cut -d' ' -f2- \
+          | jq_ "d.get('prediction', {}).get('verify_risk')" 2>/dev/null)
+    [ "$GOT" = "0.42" ] && ok "read back from the twin: verify_risk=0.42" \
+      || no "the status route shows verify_risk='$GOT'" "is the prediction feature writable by the Ditto user?"
+  fi
+  R=$(incall POST "$TWIN/twin/$TWIN_BOARD/prediction" "$ADMIN_TOKEN" '{"properties":{"bad":{"nested":1}}}')
+  [ "$(code_of "$R")" = "422" ] && ok "a nested value is refused: 422" \
+    || no "a nested value gave $(code_of "$R")" "$(body_of "$R")"
+fi
+
+head_ "T10. The board's short ID is in MariaDB, on the twin, and resolves"
+TAG=$(docker exec -e B="$TWIN_BOARD" s4t-ditto-provisioner python3 -c '
+import os, pymysql
+c = pymysql.connect(host=os.environ["S4T_DB_HOST"], port=int(os.environ["S4T_DB_PORT"]),
+                    user=os.environ["S4T_DB_USER"], password=os.environ["S4T_DB_PASS"],
+                    database=os.environ["S4T_DB_NAME"])
+cur = c.cursor()
+cur.execute("SELECT tag_id FROM board_markers WHERE board_uuid=%s AND retired_at IS NULL", (os.environ["B"],))
+r = cur.fetchone(); print(r[0] if r else "")
+' 2>/dev/null | tr -d '\r\n')
+if [ -z "$TWIN_BOARD" ] || [ -z "$ADMIN_TOKEN" ]; then
+  void "TWIN_BOARD not set"
+elif [ -z "$TAG" ]; then
+  no "no board_markers row for $TWIN_BOARD" \
+     "was the conductor restarted so iotronic-dbsync ran migration a7b8c9d0e1f2? then wait one provisioner pass (30 s)"
+else
+  ok "MariaDB: $TWIN_BOARD has tag $TAG"
+  ON=$(incall GET "$TWIN/twin/$TWIN_BOARD/status" "$ADMIN_TOKEN" | cut -d' ' -f2- \
+       | jq_ "(d.get('marker') or {}).get('tagId')" 2>/dev/null)
+  [ "$ON" = "$TAG" ] && ok "the twin carries the same tag" \
+    || no "the twin's marker is '$ON', MariaDB says $TAG" "wait one provisioner pass and run again"
+  SITE="${S4T_SITE_ID:-verify}"
+  R=$(incall GET "$TWIN/sites/$SITE/markers/tag36h11/$TAG" "$ADMIN_TOKEN")
+  DEV=$(body_of "$R" | jq_ "d.get('device_id')" 2>/dev/null)
+  [ "$(code_of "$R")" = "200" ] && [ "$DEV" = "$TWIN_BOARD" ] \
+    && ok "marker $SITE/tag36h11/$TAG resolves to the board" \
+    || no "marker lookup gave $(code_of "$R")" "$(body_of "$R")"
+  R=$(incall GET "$TWIN/sites/$SITE/markers/tag36h11/2147483647" "$ADMIN_TOKEN")
+  [ "$(code_of "$R")" = "404" ] && body_of "$R" | grep -q marker_not_found \
+    && ok "an unbound tag: 404 marker_not_found" \
+    || no "an unbound tag gave $(code_of "$R")" "$(body_of "$R")"
+  PUB=$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:${TWIN_API_EXTERNAL_PORT:-8892}/health")
+  [ "$PUB" = "200" ] && ok "the Twin API answers on host port ${TWIN_API_EXTERNAL_PORT:-8892}" \
+    || no "host port ${TWIN_API_EXTERNAL_PORT:-8892} gave '$PUB'" "recreate s4t-twin-api so its port is published"
 fi
 
 head_ "T1. Ping reaches Lightning-Rod"
@@ -232,6 +291,10 @@ want() {   # ACTION CONDITION_TEXT
 if [ -n "$TWIN_BOARD" ]; then
   want desired.set "the twin service could not queue it, or T4 failed"
   want desired.clear "the twin service could not queue it, or T4 failed"
+  PSEEN=$(curl -s -H "$H" "$API/audit/events?from_seq=$SEQ0&machine_action=prediction.write&actor_type=service&limit=50" \
+          | jq_ "len([i for i in d['items'] if (i.get('action') or {}).get('detail', {}).get('properties', {}).get('verify_risk') == 0.42])" 2>/dev/null)
+  [ "${PSEEN:-0}" -ge 1 ] 2>/dev/null && ok "prediction.write recorded with its values (the prediction history)" \
+    || no "prediction.write with verify_risk=0.42 missing from the audit log" "T9 failed, or the record was not queued"
 fi
 [ -n "$LR_BOARD" ] && want device.ping "is the public iot endpoint the proxy? verify_audit_logger.sh check 1"
 [ -n "$LR_BOARD" ] && [ "$RUN_REBOOT" = "1" ] && want device.reboot ""

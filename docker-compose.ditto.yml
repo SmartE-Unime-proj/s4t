@@ -681,6 +681,11 @@ services:
     networks:
       s4t:
         aliases: [s4t-twin-api]
+    # Published for clients outside the stack: the prediction model and the
+    # smart-glasses client. Plain HTTP; every route but /health needs a
+    # Keystone token.
+    ports:
+      - "${TWIN_API_EXTERNAL_PORT:-8892}:8892"
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -695,6 +700,12 @@ services:
       TWIN_WRITE_ROLES: "${TWIN_WRITE_ROLES:-admin}"
       # Roles allowed to READ twin status. Empty means any valid token.
       TWIN_READ_ROLES: "${TWIN_READ_ROLES:-}"
+      # Roles allowed to write a prediction (POST /twin/<uuid>/prediction).
+      # Give a model's account twin_predictor, not admin, so it cannot also
+      # set desired values on machines.
+      TWIN_PREDICT_ROLES: "${TWIN_PREDICT_ROLES:-admin,twin_predictor}"
+      # This site's id, checked by the marker lookup. Empty accepts any.
+      S4T_SITE_ID: "${S4T_SITE_ID:-}"
       TWIN_ALLOWLIST: "/etc/s4t/twin_allowlist.json"
       # Seconds before a desired value the device has not reached is shown
       # as "not confirmed" instead of "pending".

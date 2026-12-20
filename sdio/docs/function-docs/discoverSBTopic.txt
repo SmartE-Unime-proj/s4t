@@ -1,0 +1,2 @@
+destSBName=SB3
+Topic=test.oncounter

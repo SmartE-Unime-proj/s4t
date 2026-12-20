@@ -1,0 +1,749 @@
+# Eclipse Ditto, the digital twin layer for Stack4Things.
+#
+# This is an OVERLAY. It is never used alone and it never edits
+# docker-compose.yml. Bring the whole system up with:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.ditto.yml up -d
+#
+# Differences from the upstream eclipse-ditto compose file, all deliberate:
+#
+#   * services are prefixed ditto-* because they share the s4t network with
+#     Stack4Things and names like "gateway" and "nginx" should not be squatted
+#   * every Java service keeps the ditto-cluster network alias, which is how
+#     Pekko discovers its seed nodes. Removing it breaks cluster formation.
+#   * the Java services depend on each other with service_started, NEVER
+#     service_healthy. Pekko bootstrap needs 2 contact points before it forms
+#     a cluster, and a node is not healthy until the cluster exists. Waiting
+#     for a peer to be healthy is therefore a deadlock: policies waits for the
+#     cluster, the cluster waits for a second member. They must start together.
+#   * mongodb gets a NAMED VOLUME. Upstream has none, so compose down destroys
+#     every twin. That is fine for evaluation and not for a factory.
+#   * mongodb and the gateway are NOT published to the host. Only nginx is.
+#     Upstream publishes 27017 and 8081, which is unnecessary exposure.
+#   * credentials come from .env, never from the file
+#   * log rotation is configured, an idle connection can otherwise fill a disk
+#   * memory limits are variables so the whole stack can be tuned per host
+#   * swagger-ui is dropped, and the /apidoc location removed from nginx.conf
+#     accordingly, because nginx resolves literal proxy_pass upstreams at
+#     startup and would refuse to start otherwise
+
+services:
+  # ---------------------------------------------------------------- storage
+  ditto-mongodb:
+    image: docker.io/mongo:7.0
+    container_name: ditto-mongodb
+    restart: unless-stopped
+    command: mongod --storageEngine wiredTiger --noscripting
+    user: mongodb
+    environment:
+      TZ: ${TZ:-Europe/Rome}
+    volumes:
+      - ditto_mongodb_data:/data/db
+    networks:
+      s4t:
+        aliases: [ditto-mongodb]
+    healthcheck:
+      test:
+        ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 15s
+      timeout: 10s
+      retries: 6
+      start_period: 40s
+    deploy:
+      resources:
+        limits:
+          memory: ${DITTO_MEM_MONGO:-512m}
+    logging:
+      driver: json-file
+      options: { max-size: "50m", max-file: "3" }
+
+  # ------------------------------------------------------------ ditto core
+  ditto-policies:
+    image: docker.io/eclipse/ditto-policies:${DITTO_VERSION:-3.9.6}
+    container_name: ditto-policies
+    restart: unless-stopped
+    depends_on:
+      ditto-mongodb: { condition: service_healthy }
+    environment:
+      - TZ=${TZ:-Europe/Rome}
+      - BIND_HOSTNAME=0.0.0.0
+      - MONGO_DB_HOSTNAME=ditto-mongodb
+      - JAVA_TOOL_OPTIONS=${DITTO_JAVA_OPTS}
+    networks:
+      s4t:
+        aliases: [ditto-cluster, ditto-policies]
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail http://localhost:7626/alive || exit 1"]
+      interval: 30s
+      timeout: 15s
+      retries: 4
+      start_period: 120s
+    deploy:
+      resources:
+        limits:
+          memory: ${DITTO_MEM_POLICIES:-512m}
+    logging:
+      driver: json-file
+      options: { max-size: "50m", max-file: "3" }
+
+  ditto-things:
+    image: docker.io/eclipse/ditto-things:${DITTO_VERSION:-3.9.6}
+    container_name: ditto-things
+    restart: unless-stopped
+    depends_on:
+      ditto-mongodb: { condition: service_healthy }
+      ditto-policies: { condition: service_started }
+    environment:
+      - TZ=${TZ:-Europe/Rome}
+      - BIND_HOSTNAME=0.0.0.0
+      - MONGO_DB_HOSTNAME=ditto-mongodb
+      - JAVA_TOOL_OPTIONS=${DITTO_JAVA_OPTS}
+    networks:
+      s4t:
+        aliases: [ditto-cluster, ditto-things]
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail http://localhost:7626/alive || exit 1"]
+      interval: 30s
+      timeout: 15s
+      retries: 4
+      start_period: 120s
+    deploy:
+      resources:
+        limits:
+          memory: ${DITTO_MEM_THINGS:-512m}
+    logging:
+      driver: json-file
+      options: { max-size: "50m", max-file: "3" }
+
+  ditto-things-search:
+    image: docker.io/eclipse/ditto-things-search:${DITTO_VERSION:-3.9.6}
+    container_name: ditto-things-search
+    restart: unless-stopped
+    depends_on:
+      ditto-mongodb: { condition: service_healthy }
+      ditto-policies: { condition: service_started }
+    environment:
+      - TZ=${TZ:-Europe/Rome}
+      - BIND_HOSTNAME=0.0.0.0
+      - MONGO_DB_HOSTNAME=ditto-mongodb
+      - JAVA_TOOL_OPTIONS=${DITTO_JAVA_OPTS}
+    networks:
+      s4t:
+        aliases: [ditto-cluster, ditto-things-search]
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail http://localhost:7626/alive || exit 1"]
+      interval: 30s
+      timeout: 15s
+      retries: 4
+      start_period: 120s
+    deploy:
+      resources:
+        limits:
+          memory: ${DITTO_MEM_SEARCH:-512m}
+    logging:
+      driver: json-file
+      options: { max-size: "50m", max-file: "3" }
+
+  ditto-connectivity:
+    image: docker.io/eclipse/ditto-connectivity:${DITTO_VERSION:-3.9.6}
+    container_name: ditto-connectivity
+    restart: unless-stopped
+    depends_on:
+      ditto-mongodb: { condition: service_healthy }
+      ditto-policies: { condition: service_started }
+      rabbitmq: { condition: service_healthy }
+    environment:
+      - TZ=${TZ:-Europe/Rome}
+      - BIND_HOSTNAME=0.0.0.0
+      - MONGO_DB_HOSTNAME=ditto-mongodb
+      # NOTE upstream comment: the amqp client can throw OOM and cause a restart
+      # loop, so ExitOnOutOfMemoryError is deliberately NOT set for this one.
+      - JAVA_TOOL_OPTIONS=${DITTO_JAVA_OPTS_CONNECTIVITY}
+    networks:
+      s4t:
+        aliases: [ditto-cluster, ditto-connectivity]
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail http://localhost:7626/alive || exit 1"]
+      interval: 30s
+      timeout: 15s
+      retries: 4
+      start_period: 120s
+    deploy:
+      resources:
+        limits:
+          memory: ${DITTO_MEM_CONNECTIVITY:-768m}
+    logging:
+      driver: json-file
+      options: { max-size: "50m", max-file: "3" }
+
+  ditto-gateway:
+    image: docker.io/eclipse/ditto-gateway:${DITTO_VERSION:-3.9.6}
+    container_name: ditto-gateway
+    restart: unless-stopped
+    depends_on:
+      ditto-policies: { condition: service_started }
+      ditto-things: { condition: service_started }
+    environment:
+      - TZ=${TZ:-Europe/Rome}
+      - BIND_HOSTNAME=0.0.0.0
+      # nginx authenticates and forwards the identity as nginx:<user>
+      - ENABLE_PRE_AUTHENTICATION=true
+      - DEVOPS_PASSWORD=${DITTO_DEVOPS_PASSWORD:?set DITTO_DEVOPS_PASSWORD in .env}
+      - JAVA_TOOL_OPTIONS=${DITTO_JAVA_OPTS}
+    networks:
+      s4t:
+        aliases: [ditto-cluster, ditto-gateway]
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail http://localhost:7626/alive || exit 1"]
+      interval: 30s
+      timeout: 15s
+      retries: 4
+      start_period: 120s
+    deploy:
+      resources:
+        limits:
+          memory: ${DITTO_MEM_GATEWAY:-512m}
+    logging:
+      driver: json-file
+      options: { max-size: "50m", max-file: "3" }
+
+  ditto-ui:
+    image: docker.io/eclipse/ditto-ui:${DITTO_VERSION:-3.9.6}
+    container_name: ditto-ui
+    restart: unless-stopped
+    networks:
+      s4t:
+        aliases: [ditto-ui]
+    deploy:
+      resources:
+        limits:
+          memory: ${DITTO_MEM_UI:-64m}
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "2" }
+
+  ditto-nginx:
+    image: docker.io/nginx:1.27-alpine
+    container_name: ditto-nginx
+    restart: unless-stopped
+    depends_on:
+      ditto-gateway: { condition: service_healthy }
+      ditto-ui: { condition: service_started }
+    volumes:
+      - ./conf_ditto/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./conf_ditto/nginx.htpasswd:/etc/nginx/nginx.htpasswd:ro
+      - ./conf_ditto/nginx-cors.conf:/etc/nginx/nginx-cors.conf:ro
+      - ./conf_ditto/index.html:/etc/nginx/html/index.html:ro
+    ports:
+      # 8080 is iotronic-wstun on this host, hence 8090
+      - "${DITTO_EXTERNAL_PORT:-8090}:80"
+    networks:
+      s4t:
+        aliases: [ditto-nginx]
+    healthcheck:
+      # Tests that nginx itself is serving. Do NOT point this at /status: that
+      # proxies to the gateway's /overall/status, which requires Ditto's status
+      # credentials and returns 401, so wget exits non-zero and nginx is
+      # wrongly marked unhealthy. The gateway's own health is already covered
+      # by the ditto-gateway healthcheck.
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/ || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          memory: ${DITTO_MEM_NGINX:-64m}
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "2" }
+
+  s4t-ditto-bootstrap:
+    build:
+      context: .
+      dockerfile: docker/ditto-tools/Dockerfile
+    image: s4t/ditto-tools:local
+    container_name: s4t-ditto-bootstrap
+    # One shot. It must run to completion and exit, not restart.
+    restart: "no"
+    command: ["s4t_ditto_bootstrap.py"]
+    networks:
+      s4t:
+        aliases: [s4t-ditto-bootstrap]
+    depends_on:
+      ditto-gateway:
+        condition: service_healthy
+      ditto-nginx:
+        condition: service_healthy
+      # It creates a CONNECTION, which the gateway routes to the connectivity
+      # shard. Without this, `up -d s4t-ditto-bridge` starts the bootstrap
+      # with no connectivity service running and the call hangs until timeout.
+      ditto-connectivity:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      # talks to Ditto through nginx on the internal network, not localhost:8090
+      DITTO_URL: "http://ditto-nginx:80"
+      DITTO_API_USER: "${DITTO_API_USER:-s4t}"
+      DITTO_API_PASSWORD: "${DITTO_API_PASSWORD:?set DITTO_API_PASSWORD in .env}"
+      DITTO_DEVOPS_USER: "${DITTO_DEVOPS_USER:-devops}"
+      DITTO_DEVOPS_PASSWORD: "${DITTO_DEVOPS_PASSWORD:?set DITTO_DEVOPS_PASSWORD in .env}"
+      DITTO_NAMESPACE: "${DITTO_NAMESPACE:-s4t}"
+      DITTO_POLICY: "${DITTO_POLICY:-s4t:fleet-unime-lab}"
+      DITTO_CONNECTION_ID: "${DITTO_CONNECTION_ID:-s4t-rabbitmq}"
+      S4T_AMQP_HOST: "${S4T_AMQP_HOST:-rabbitmq}"
+      S4T_AMQP_PORT: "${S4T_AMQP_PORT:-5672}"
+      S4T_AMQP_USER: "${S4T_AMQP_USER:-openstack}"
+      S4T_AMQP_PASS: "${S4T_AMQP_PASS:-unime}"
+      S4T_AMQP_VHOST: "${S4T_AMQP_VHOST:-/}"
+      DITTO_INBOUND_QUEUE: "${DITTO_INBOUND_QUEUE:-ditto.inbound}"
+      DITTO_OUTBOUND_EXCHANGE: "${DITTO_OUTBOUND_EXCHANGE:-ditto}"
+      DITTO_OUTBOUND_KEY: "${DITTO_OUTBOUND_KEY:-outbound}"
+      DITTO_OUTBOUND_QUEUE: "${DITTO_OUTBOUND_QUEUE:-ditto.commands}"
+      DITTO_EVENTS_KEY: "${DITTO_EVENTS_KEY:-twin.events}"
+      DITTO_EVENTS_QUEUE: "${DITTO_EVENTS_QUEUE:-ditto.twin.events}"
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "2" }
+
+  # --------------------------------------------------------------- stage C
+  # crossbar has no healthcheck in docker-compose.yml, so nothing could wait
+  # on it properly. This override adds one WITHOUT editing that file, using
+  # the same socket probe iotronic-wagent already uses in this deployment.
+  crossbar:
+    healthcheck:
+      test: ["CMD", "python3", "-c",
+             "import socket; socket.create_connection(('127.0.0.1', 8181), timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+
+  # --------------------------------------------------------------- stage L4
+  # Puts the audit proxy into Horizon's path, without touching Horizon and
+  # without giving the proxy any credentials of its own.
+  #
+  # Horizon holds no conductor URL. It resolves the `iot` service through the
+  # Keystone catalog on every call, so changing one catalog entry is the whole
+  # insertion. Keystone's setup block reads this variable and reconciles the
+  # PUBLIC endpoint on every boot; the base file defaults it to the conductor,
+  # so the plain stack is unaffected and this overlay is what switches it.
+  #
+  # Only `public` is redirected. Internal and admin traffic still goes
+  # straight to the conductor, which keeps the audit log a record of operator
+  # actions rather than of the platform talking to itself.
+  #
+  # Two consequences worth knowing. Keystone only runs this at ITS start, so
+  # after adding the overlay to a running system you must recreate keystone.
+  # And Horizon re-reads the catalog only when a new token is issued, so an
+  # open session keeps the old URL until you log out and back in.
+  keystone:
+    environment:
+      IOT_PUBLIC_ENDPOINT_URL: "${IOT_PUBLIC_ENDPOINT_URL:-http://s4t-audit-proxy:8812}"
+
+  # --------------------------------------------------------------- stage L6
+  # The IoT Overview panel, added to Horizon's sidebar by bind mount.
+  #
+  # Two paths, both confirmed by inspecting the running container:
+  #   * the LIVE package is in dist-packages. /opt/build/iotronic-ui is only
+  #     the source checkout used at build time, and mounting over it would
+  #     have no effect at all.
+  #   * enabled files are read from openstack_dashboard/enabled/, which is
+  #     where the installer put _6000_iot.py and the other panels.
+  #
+  # Read only, because Python 2 tries to write .pyc files next to the source
+  # and carries on quietly when it cannot.
+  #
+  # Apache must be restarted for a new enabled file to be read:
+  #   docker exec iotronic-ui apachectl -k graceful
+  #
+  # To remove the panel, delete these two lines and restart the container.
+  # Nothing else in the deployment refers to it.
+  iotronic-ui:
+    volumes:
+      - ./panels/iot_overview:/usr/local/lib/python2.7/dist-packages/iotronic_ui/iot/iot_overview:ro
+      # 6005: after _6000_iot.py, which registers the dashboard itself, and
+      # before _6010_iot_boards_panel.py. Horizon builds the sidebar in the
+      # order it processes these files, so the number IS the position.
+      - ./panels/_6005_iot_overview_panel.py:/usr/share/openstack-dashboard/openstack_dashboard/enabled/_6005_iot_overview_panel.py:ro
+      # Automated Actions page, right after Overview (order set by
+      # iot_overview/sidebar_order.py). Its code is in the iot_overview
+      # package mounted above; this only adds the sidebar entry.
+      - ./panels/_6006_iot_automation_panel.py:/usr/share/openstack-dashboard/openstack_dashboard/enabled/_6006_iot_automation_panel.py:ro
+      # Phase 1: the Overview panel above is also where operators act on a
+      # machine (device actions and twin actions). There is no separate
+      # Device Control panel any more.
+    environment:
+      # OVERRIDES ONLY. The panel's code defaults to exactly these values,
+      # because Apache may start Horizon with a cleared environment (Debian's
+      # apache2ctl runs httpd under `env -i`), in which case these never reach
+      # the WSGI process. The defaults keep the panel correct either way.
+      #
+      # Where the Overview panel relays twin actions. Internal only.
+      S4T_TWIN_API_URL: "http://s4t-twin-api:8892"
+      # Roles allowed to reboot a device or restart its agent from Overview.
+      # The conductor's own policy still applies on top.
+      S4T_DEVICE_ADMIN_ROLES: "${S4T_DEVICE_ADMIN_ROLES:-admin}"
+      # Seconds to wait for Lightning-Rod to answer a device action.
+      S4T_ACTION_TIMEOUT: "${S4T_ACTION_TIMEOUT:-30}"
+
+  s4t-ditto-bridge:
+    build:
+      context: .
+      dockerfile: docker/ditto-tools/Dockerfile
+    image: s4t/ditto-tools:local
+    container_name: s4t-ditto-bridge
+    restart: unless-stopped
+    command: ["s4t_ditto_bridge.py", "-v"]
+    networks:
+      s4t:
+        aliases: [s4t-ditto-bridge]
+    depends_on:
+      crossbar:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      s4t-ditto-bootstrap:
+        condition: service_completed_successfully
+    environment:
+      S4T_CROSSBAR_HOST: "${S4T_CROSSBAR_HOST:-crossbar}"
+      S4T_CROSSBAR_PORT: "${S4T_CROSSBAR_PORT:-8181}"
+      S4T_WAMP_REALM: "${S4T_WAMP_REALM:-s4t}"
+      S4T_AMQP_HOST: "${S4T_AMQP_HOST:-rabbitmq}"
+      S4T_AMQP_PORT: "${S4T_AMQP_PORT:-5672}"
+      S4T_AMQP_USER: "${S4T_AMQP_USER:-openstack}"
+      S4T_AMQP_PASS: "${S4T_AMQP_PASS:-unime}"
+      S4T_AMQP_VHOST: "${S4T_AMQP_VHOST:-/}"
+      DITTO_INBOUND_QUEUE: "${DITTO_INBOUND_QUEUE:-ditto.inbound}"
+      DITTO_OUTBOUND_EXCHANGE: "${DITTO_OUTBOUND_EXCHANGE:-ditto}"
+      DITTO_OUTBOUND_KEY: "${DITTO_OUTBOUND_KEY:-outbound}"
+      DITTO_OUTBOUND_QUEUE: "${DITTO_OUTBOUND_QUEUE:-ditto.commands}"
+      HEARTBEAT_FILE: "/tmp/bridge-alive"
+    healthcheck:
+      # stale file means the WAMP session or the AMQP channel is down, even
+      # though the process is still running. That distinction is the point.
+      test: ["CMD-SHELL",
+             "test -f /tmp/bridge-alive && [ $$(( $$(date +%s) - $$(stat -c %Y /tmp/bridge-alive) )) -lt 20 ]"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: ${MEM_BRIDGE:-192m}
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "3" }
+
+  # --------------------------------------------------------------------
+  # Stage L1 of the audit logger. Consumes the twin event queue that stage B
+  # created and has never had a consumer, and republishes each change as an
+  # audit record for the ledger developer.
+  #
+  # It captures DEVICE and SYSTEM activity only. Operator identity arrives in
+  # stage L3, which proxies the conductor and resolves the Keystone token, so
+  # every record here carries operator_name of null. See
+  # docs/Audit_Logger_Service_Design.md section 3 for why null and not a
+  # placeholder.
+  # --------------------------------------------------------------------
+  s4t-audit-logger:
+    build:
+      context: .
+      dockerfile: docker/ditto-tools/Dockerfile
+    image: s4t/ditto-tools:local
+    container_name: s4t-audit-logger
+    restart: unless-stopped
+    command: ["s4t_audit_logger.py"]
+    networks:
+      s4t:
+        aliases: [s4t-audit-logger]
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      # the source queue is declared by the bootstrap, so there is nothing to
+      # consume until it has run
+      s4t-ditto-bootstrap:
+        condition: service_completed_successfully
+    environment:
+      S4T_AMQP_HOST: "${S4T_AMQP_HOST:-rabbitmq}"
+      S4T_AMQP_PORT: "${S4T_AMQP_PORT:-5672}"
+      S4T_AMQP_USER: "${S4T_AMQP_USER:-openstack}"
+      S4T_AMQP_PASS: "${S4T_AMQP_PASS:-unime}"
+      S4T_AMQP_VHOST: "${S4T_AMQP_VHOST:-/}"
+      AUDIT_SOURCE_QUEUE: "${AUDIT_SOURCE_QUEUE:-ditto.twin.events}"
+      AUDIT_OPERATOR_QUEUE: "${AUDIT_OPERATOR_QUEUE:-s4t.audit.ingest}"
+      AUDIT_QUEUE: "${AUDIT_QUEUE:-s4t.audit}"
+      AUDIT_DB: "/data/audit.db"
+      # Same value as the conductor: stamped on every audit record as site_id.
+      S4T_SITE_ID: "${S4T_SITE_ID:-}"
+      AUDIT_API_PORT: "8890"
+      # --------------------------------------------------------------
+      # The dashboard aggregator, consumed by the IoT Overview panel in
+      # Horizon. It listens on this port and is NOT published to the host:
+      # its only client is iotronic-ui, on this Docker network. Unset the
+      # variable to switch the dashboard off entirely; the audit service
+      # does not depend on it and will not notice.
+      #
+      # The Ditto and database credentials below are the same ones
+      # s4t-ditto-provisioner already uses, so no new secret enters the
+      # deployment. Both reads are read only.
+      # --------------------------------------------------------------
+      DASHBOARD_PORT: "${DASHBOARD_PORT:-8891}"
+      # Shadow DLT policy check (internal only, never published). 0 turns it off.
+      DLT_SHADOW_PORT: "${DLT_SHADOW_PORT:-8893}"
+      # Comma-separated IoTronic actions the shadow refuses, to test the 403 path.
+      DLT_SHADOW_DENY_ACTIONS: "${DLT_SHADOW_DENY_ACTIONS:-}"
+      DITTO_URL: "http://ditto-nginx:80"
+      DITTO_USER: "${DITTO_API_USER:-s4t}"
+      DITTO_PASS: "${DITTO_API_PASSWORD:?set DITTO_API_PASSWORD in .env}"
+      DITTO_NAMESPACE: "${DITTO_NAMESPACE:-s4t}"
+      S4T_DB_HOST: "${S4T_DB_HOST:-iotronic-db}"
+      S4T_DB_PORT: "${S4T_DB_PORT:-3306}"
+      S4T_DB_USER: "${S4T_DB_USER:-iotronic}"
+      S4T_DB_PASS: "${S4T_DB_PASS:-unime}"
+      S4T_DB_NAME: "${S4T_DB_NAME:-iotronic}"
+      AUDIT_API_TOKEN: "${AUDIT_API_TOKEN:?set AUDIT_API_TOKEN in .env}"
+      AUDIT_RETENTION_DAYS: "${AUDIT_RETENTION_DAYS:-0}"
+      HEARTBEAT_FILE: "/tmp/audit-alive"
+    volumes:
+      - s4t_audit_data:/data
+    ports:
+      - "${AUDIT_API_EXTERNAL_PORT:-8890}:8890"
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/audit-alive && [ $$(( $$(date +%s) - $$(stat -c %Y /tmp/audit-alive) )) -lt 30 ]"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: "${MEM_AUDIT_LOGGER:-160m}"
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "3" }
+
+  # --------------------------------------------------------------------
+  # Stage L4. Captures WHO acted on a machine.
+  #
+  # Horizon resolves the conductor through the Keystone catalog, so pointing
+  # the PUBLIC endpoint here puts this in the path without editing Horizon or
+  # the conductor:
+  #   openstack endpoint set <public-id> --url http://s4t-audit-proxy:8812
+  #
+  # It does not write to the database. It publishes to s4t.audit.ingest and the
+  # logger stays the single writer, because the sequence is the ledger
+  # developer's cursor and must come from one place.
+  # --------------------------------------------------------------------
+  s4t-audit-proxy:
+    build:
+      context: .
+      dockerfile: docker/ditto-tools/Dockerfile
+    image: s4t/ditto-tools:local
+    container_name: s4t-audit-proxy
+    restart: unless-stopped
+    command: ["s4t_audit_proxy.py"]
+    networks:
+      s4t:
+        aliases: [s4t-audit-proxy]
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      # needed to bind the catalog on startup, and to validate tokens at all
+      keystone:
+        condition: service_healthy
+    environment:
+      S4T_AMQP_HOST: "${S4T_AMQP_HOST:-rabbitmq}"
+      S4T_AMQP_USER: "${S4T_AMQP_USER:-openstack}"
+      S4T_AMQP_PASS: "${S4T_AMQP_PASS:-unime}"
+      S4T_AMQP_VHOST: "${S4T_AMQP_VHOST:-/}"
+      AUDIT_OPERATOR_QUEUE: "${AUDIT_OPERATOR_QUEUE:-s4t.audit.ingest}"
+      PROXY_PORT: "8812"
+      PROXY_UPSTREAM: "http://iotronic-conductor:8812"
+      OS_AUTH_URL: "http://keystone:5000"
+      # fail open by default: a logging fault must not stop machine operation.
+      # The sequence gap makes any loss visible. Set to 1 for fail closed.
+      AUDIT_FAIL_CLOSED: "${AUDIT_FAIL_CLOSED:-0}"
+      HEARTBEAT_FILE: "/tmp/proxy-alive"
+      # --------------------------------------------------------------
+      # Catalog binding is OFF, and this container holds NO credentials.
+      #
+      # The public `iot` endpoint is pointed at this proxy by Keystone's own
+      # setup block, via IOT_PUBLIC_ENDPOINT_URL, set on the keystone service
+      # further down this file. Keystone already owns the catalog and already
+      # has the rights to change it, so nothing new is exposed. The proxy sits
+      # in the path of every operator action and should not be able to rewrite
+      # service discovery.
+      #
+      # The trade: nothing restores the endpoint when this container stops, so
+      # Horizon will fail until it is repointed. `restart: unless-stopped`
+      # makes that rare and check 1 of verify_audit_logger.sh catches it.
+      # Setting AUDIT_BIND_ENDPOINT=1 re-enables self-binding with restore,
+      # but then this service needs OS_USERNAME and OS_PASSWORD.
+      # --------------------------------------------------------------
+      AUDIT_BIND_ENDPOINT: "${AUDIT_BIND_ENDPOINT:-0}"
+    # SIGTERM has to reach the restore before the container is killed. Docker's
+    # default grace period is 10s and the restore is capped at 8s.
+    stop_grace_period: 20s
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/proxy-alive && [ $$(( $$(date +%s) - $$(stat -c %Y /tmp/proxy-alive) )) -lt 30 ]"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: "${MEM_AUDIT_PROXY:-160m}"
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "3" }
+
+  s4t-ditto-provisioner:
+    build:
+      context: .
+      dockerfile: docker/ditto-tools/Dockerfile
+    image: s4t/ditto-tools:local
+    container_name: s4t-ditto-provisioner
+    restart: unless-stopped
+    # No --create-policy: the bootstrap owns the policy, and this service is
+    # gated on it having completed, so the policy is guaranteed to exist.
+    # --repair-policies fixes any twin implicitly created by a telemetry
+    # message that arrived before its board was provisioned.
+    command: ["s4t_ditto_provisioner.py", "--watch",
+              "--interval", "${PROVISIONER_INTERVAL:-30}",
+              "--repair-policies"]
+    networks:
+      s4t:
+        aliases: [s4t-ditto-provisioner]
+    depends_on:
+      iotronic-db:
+        condition: service_healthy
+      # It reconciles by SEARCHING for existing twins, so things-search has to
+      # be up, not just things.
+      ditto-things-search:
+        condition: service_healthy
+      s4t-ditto-bootstrap:
+        condition: service_completed_successfully
+    environment:
+      DITTO_URL: "http://ditto-nginx:80"
+      DITTO_USER: "${DITTO_API_USER:-s4t}"
+      DITTO_PASS: "${DITTO_API_PASSWORD:?set DITTO_API_PASSWORD in .env}"
+      DITTO_NAMESPACE: "${DITTO_NAMESPACE:-s4t}"
+      DITTO_POLICY: "${DITTO_POLICY:-s4t:fleet-unime-lab}"
+      S4T_DB_HOST: "${S4T_DB_HOST:-iotronic-db}"
+      S4T_DB_PORT: "${S4T_DB_PORT:-3306}"
+      S4T_DB_USER: "${S4T_DB_USER:-iotronic}"
+      S4T_DB_PASS: "${S4T_DB_PASS:-unime}"
+      S4T_DB_NAME: "${S4T_DB_NAME:-iotronic}"
+      HEARTBEAT_FILE: "/tmp/provisioner-alive"
+    healthcheck:
+      # touched only after a pass with zero failures, so a provisioner that
+      # cannot reach MariaDB or Ditto goes unhealthy rather than looping quietly
+      test: ["CMD-SHELL",
+             "test -f /tmp/provisioner-alive && [ $$(( $$(date +%s) - $$(stat -c %Y /tmp/provisioner-alive) )) -lt 120 ]"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          memory: ${MEM_PROVISIONER:-192m}
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "3" }
+
+  # ------------------------------------------------------------- Phase 1
+  # The twin command service. The ONLY way a person writes desired state on
+  # a twin. Horizon's IoT Overview panel calls it server side with the
+  # operator's own Keystone token; it validates the token with Keystone,
+  # checks the role and the allow list, writes to Ditto and records the
+  # operator's name in the audit log.
+  #
+  # NO PORT IS PUBLISHED. Its only client is iotronic-ui on this network.
+  # It holds the Ditto credential so the browser never does, and it is kept
+  # out of the audit proxy, which deliberately holds no credentials.
+  #
+  # Additive: without this service the Overview still works; only its twin
+  # actions report the service as unreachable.
+  s4t-twin-api:
+    build:
+      context: .
+      dockerfile: docker/ditto-tools/Dockerfile
+    image: s4t/ditto-tools:local
+    container_name: s4t-twin-api
+    restart: unless-stopped
+    command: ["s4t_twin_api.py"]
+    networks:
+      s4t:
+        aliases: [s4t-twin-api]
+    # Published for clients outside the stack: the prediction model and the
+    # smart-glasses client. Plain HTTP; every route but /health needs a
+    # Keystone token.
+    ports:
+      - "${TWIN_API_EXTERNAL_PORT:-8892}:8892"
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      keystone:
+        condition: service_healthy
+      s4t-ditto-bootstrap:
+        condition: service_completed_successfully
+    environment:
+      TWIN_API_PORT: "8892"
+      OS_AUTH_URL: "http://keystone:5000"
+      # Roles allowed to set or clear desired state. Comma separated.
+      TWIN_WRITE_ROLES: "${TWIN_WRITE_ROLES:-admin}"
+      # Roles allowed to READ twin status. Empty means any valid token.
+      TWIN_READ_ROLES: "${TWIN_READ_ROLES:-}"
+      # Roles allowed to write a prediction (POST /twin/<uuid>/prediction).
+      # Give a model's account twin_predictor, not admin, so it cannot also
+      # set desired values on machines.
+      TWIN_PREDICT_ROLES: "${TWIN_PREDICT_ROLES:-admin,twin_predictor}"
+      # This site's id, checked by the marker lookup. Empty accepts any.
+      S4T_SITE_ID: "${S4T_SITE_ID:-}"
+      TWIN_ALLOWLIST: "/etc/s4t/twin_allowlist.json"
+      # Seconds before a desired value the device has not reached is shown
+      # as "not confirmed" instead of "pending".
+      TWIN_CONFIRM_TIMEOUT: "${TWIN_CONFIRM_TIMEOUT:-60}"
+      # Fail open like the audit proxy. 1 refuses writes the audit log
+      # cannot record.
+      TWIN_FAIL_CLOSED: "${TWIN_FAIL_CLOSED:-0}"
+      DITTO_URL: "http://ditto-nginx:80"
+      DITTO_USER: "${DITTO_API_USER:-s4t}"
+      DITTO_PASS: "${DITTO_API_PASSWORD:?set DITTO_API_PASSWORD in .env}"
+      DITTO_NAMESPACE: "${DITTO_NAMESPACE:-s4t}"
+      S4T_AMQP_HOST: "${S4T_AMQP_HOST:-rabbitmq}"
+      S4T_AMQP_USER: "${S4T_AMQP_USER:-openstack}"
+      S4T_AMQP_PASS: "${S4T_AMQP_PASS:-unime}"
+      S4T_AMQP_VHOST: "${S4T_AMQP_VHOST:-/}"
+      AUDIT_OPERATOR_QUEUE: "${AUDIT_OPERATOR_QUEUE:-s4t.audit.ingest}"
+      HEARTBEAT_FILE: "/tmp/twin-api-alive"
+    volumes:
+      # Re-read on every request: edit the file, no restart needed.
+      - ./conf_twin/twin_allowlist.json:/etc/s4t/twin_allowlist.json:ro
+    healthcheck:
+      # Touched only while the audit queue is reachable, so a service that
+      # could write twins without recording them does not look healthy.
+      test: ["CMD-SHELL", "test -f /tmp/twin-api-alive && [ $$(( $$(date +%s) - $$(stat -c %Y /tmp/twin-api-alive) )) -lt 30 ]"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: "${MEM_TWIN_API:-128m}"
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "3" }
+
+volumes:
+  s4t_audit_data:
+    name: s4t_audit_data
+  ditto_mongodb_data:
+    name: ditto_mongodb_data

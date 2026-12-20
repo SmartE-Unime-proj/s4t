@@ -1,0 +1,3 @@
+srcSBName=SB1
+destSBName=SB3
+Topic=domain1.test.oncounter

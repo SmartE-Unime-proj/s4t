@@ -1,0 +1,7 @@
+destSBName=SB1
+destBrokerName=Broker1D1
+destTopic=domain1.test.oncounter2
+
+destSBName=SB3
+destBrokerName=Broker1D3
+destTopic=domain3.test.oncounter2

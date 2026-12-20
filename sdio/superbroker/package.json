@@ -1,0 +1,9 @@
+{
+  "name": "sdio-superbroker",
+  "version": "1.0.0",
+  "description": "SDIO SuperBroker: per-domain controller of brokers, topics and forwarding routes",
+  "main": "controllerSB.js",
+  "scripts": { "start": "node controllerSB.js", "check": "node --check controllerSB.js" },
+  "engines": { "node": ">=18" },
+  "dependencies": { "express": "^5.2.1", "mariadb": "^2.5.5" }
+}

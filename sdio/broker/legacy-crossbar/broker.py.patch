@@ -1,0 +1,30 @@
+--- a/crossbar/router/broker.py	2019-07-08 10:43:53.000000000 +0200
++++ b/crossbar/router/broker.py	2026-03-25 11:44:46.000000000 +0100
+@@ -48,6 +48,7 @@
+ from crossbar.router import RouterOptions, NotAttached
+ 
+ from txaio import make_logger
++from .externalCommunication import *
+ 
+ __all__ = ('Broker',)
+ 
+@@ -134,6 +135,8 @@
+         # it is configured to track
+         if self._event_store:
+             self._event_store.attach_subscription_map(self._subscription_map)
++		
++        inizio()
+ 
+     def attach(self, session):
+         """
+@@ -346,7 +349,9 @@
+         if publish.retain:
+             retain_event = True
+ 
+-        # go on if (otherwise there isn't anything to do anyway):
++        
++        addToTopics(publish.topic)
++	# go on if (otherwise there isn't anything to do anyway):
+         #
+         #   - there are any active subscriptions OR
+         #   - the publish is to be acknowledged OR

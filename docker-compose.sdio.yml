@@ -1,0 +1,279 @@
+# SDIO (Serverless Pub/Sub federation) for Stack4Things.
+#
+# OVERLAY, like docker-compose.ditto.yml: it never edits docker-compose.yml.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.sdio.yml up -d --build
+#
+# With the Ditto twin layer as well (see docker-compose.sdio-ditto.yml):
+#
+#   docker compose -f docker-compose.yml -f docker-compose.ditto.yml \
+#                  -f docker-compose.sdio.yml -f docker-compose.sdio-ditto.yml up -d --build
+#
+# Adds, all on the existing `s4t` network:
+#   sdio-db            one MariaDB holding feddb (federator) and sbdb (SuperBroker)
+#   sdio-federator     FaaS-compatible function endpoint + /federation/* API
+#   sdio-superbroker   SuperBroker of domain SDIO_DOMAIN_1
+#   sdio-broker        sidecar agent that gives the S4T Crossbar its SDIO behaviour
+#   s4t-sdio-gateway   Keystone-authenticated, audited API the Horizon tab calls
+# and, only with `--profile sdio-second-domain`, a second SuperBroker/broker
+# pair so there is something to federate with on a single host.
+#
+# The Horizon panel is mounted into iotronic-ui exactly like the Overview panel.
+# Needs SDIO_* values in .env, see .env.sdio.example.
+
+x-sdio-fed-env: &fed-env
+  FEDDB_HOST: sdio-db
+  FEDDB_PORT: "3306"
+  FEDDB_USER: federator
+  FEDDB_PASSWORD: "${SDIO_FEDDB_PASSWORD:?set SDIO_FEDDB_PASSWORD in .env}"
+  FEDDB_NAME: feddb
+  FEDERATOR_URL: http://sdio-federator:7070
+  SB_PORT: "9101"
+  SDIO_TOKEN: "${SDIO_TOKEN:-}"
+
+x-sdio-sb-env: &sb-env
+  SBDB_HOST: sdio-db
+  SBDB_PORT: "3306"
+  SBDB_USER: superbroker
+  SBDB_PASSWORD: "${SDIO_SBDB_PASSWORD:?set SDIO_SBDB_PASSWORD in .env}"
+  FEDERATOR_URL: http://sdio-federator:7070
+  SB_PORT: "9101"
+  BROKER_PORT: "9102"
+  SDIO_TOKEN: "${SDIO_TOKEN:-}"
+
+x-sdio-broker-env: &broker-env
+  S4T_CROSSBAR_HOST: "${S4T_CROSSBAR_HOST:-crossbar}"
+  S4T_CROSSBAR_PORT: "${S4T_CROSSBAR_PORT:-8181}"
+  S4T_WAMP_REALM: "${S4T_WAMP_REALM:-s4t}"
+  BROKER_PORT: "9102"
+  SDIO_TOKEN: "${SDIO_TOKEN:-}"
+
+services:
+  sdio-db:
+    image: mariadb:11
+    container_name: sdio-db
+    restart: unless-stopped
+    environment:
+      MARIADB_ROOT_PASSWORD: "${SDIO_DB_ROOT_PASSWORD:?set SDIO_DB_ROOT_PASSWORD in .env}"
+      FEDDB_PASSWORD: "${SDIO_FEDDB_PASSWORD:?set SDIO_FEDDB_PASSWORD in .env}"
+      SBDB_PASSWORD: "${SDIO_SBDB_PASSWORD:?set SDIO_SBDB_PASSWORD in .env}"
+    volumes:
+      - sdio_db_data:/var/lib/mysql
+      - ./sdio/db/init-sdio.sql:/docker-entrypoint-initdb.d/10-init-sdio.sql:ro
+      - ./sdio/db/init-users.sh:/docker-entrypoint-initdb.d/20-init-users.sh:ro
+    networks:
+      s4t:
+        aliases: [sdio-db]
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: "${MEM_SDIO_DB:-256m}"
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "3" }
+
+  sdio-federator:
+    build: ./sdio/federator
+    image: s4t/sdio-federator:local
+    container_name: sdio-federator
+    restart: unless-stopped
+    depends_on:
+      sdio-db:
+        condition: service_healthy
+    environment:
+      <<: *fed-env
+    ports:
+      # Loopback only: the gateway reaches it over the s4t network.
+      - "127.0.0.1:${SDIO_FEDERATOR_PORT:-7070}:7070"
+    networks:
+      s4t:
+        aliases: [sdio-federator]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:7070/health', timeout=3).status == 200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          memory: "${MEM_SDIO_FEDERATOR:-128m}"
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "3" }
+
+  sdio-superbroker:
+    build: ./sdio/superbroker
+    image: s4t/sdio-superbroker:local
+    container_name: sdio-superbroker
+    restart: unless-stopped
+    depends_on:
+      sdio-db:
+        condition: service_healthy
+      sdio-federator:
+        condition: service_healthy
+    environment:
+      <<: *sb-env
+      SB_NAME: "${SDIO_SB1_NAME:-SB1}"
+      SB_DOMAIN: "${SDIO_DOMAIN_1:-domain1}"
+      SB_ADVERTISE_IP: sdio-superbroker
+      SBDB_NAME: sbdb
+    networks:
+      s4t:
+        aliases: [sdio-superbroker]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:9101/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          memory: "${MEM_SDIO_SB:-128m}"
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "3" }
+
+  sdio-broker:
+    build: ./sdio/broker
+    image: s4t/sdio-broker:local
+    container_name: sdio-broker
+    restart: unless-stopped
+    depends_on:
+      crossbar:
+        condition: service_healthy
+      sdio-superbroker:
+        condition: service_healthy
+    environment:
+      <<: *broker-env
+      BROKER_NAME: "${SDIO_BROKER1_NAME:-Broker1D1}"
+      BROKER_ADVERTISE_IP: sdio-broker
+      SB_URL: http://sdio-superbroker:9101
+    networks:
+      s4t:
+        aliases: [sdio-broker]
+    deploy:
+      resources:
+        limits:
+          memory: "${MEM_SDIO_BROKER:-96m}"
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "3" }
+
+  # ---- second domain, so a single host can demonstrate a federation --------
+  sdio-superbroker-2:
+    profiles: ["sdio-second-domain"]
+    build: ./sdio/superbroker
+    image: s4t/sdio-superbroker:local
+    container_name: sdio-superbroker-2
+    restart: unless-stopped
+    depends_on:
+      sdio-db:
+        condition: service_healthy
+      sdio-federator:
+        condition: service_healthy
+    environment:
+      <<: *sb-env
+      SB_NAME: "${SDIO_SB2_NAME:-SB2}"
+      SB_DOMAIN: "${SDIO_DOMAIN_2:-domain2}"
+      SB_ADVERTISE_IP: sdio-superbroker-2
+      # A SuperBroker owns its database: same server, separate schema.
+      SBDB_NAME: sbdb2
+    networks:
+      s4t:
+        aliases: [sdio-superbroker-2]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:9101/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  sdio-broker-2:
+    profiles: ["sdio-second-domain"]
+    build: ./sdio/broker
+    image: s4t/sdio-broker:local
+    container_name: sdio-broker-2
+    restart: unless-stopped
+    depends_on:
+      crossbar:
+        condition: service_healthy
+      sdio-superbroker-2:
+        condition: service_healthy
+    environment:
+      <<: *broker-env
+      BROKER_NAME: "${SDIO_BROKER2_NAME:-Broker1D2}"
+      BROKER_ADVERTISE_IP: sdio-broker-2
+      SB_URL: http://sdio-superbroker-2:9101
+    networks:
+      s4t:
+        aliases: [sdio-broker-2]
+
+  # ---------------------------------------------------------------- gateway
+  s4t-sdio-gateway:
+    build:
+      context: .
+      dockerfile: docker/ditto-tools/Dockerfile
+    image: s4t/ditto-tools:local
+    container_name: s4t-sdio-gateway
+    restart: unless-stopped
+    command: ["s4t_sdio_gateway.py"]
+    networks:
+      s4t:
+        aliases: [s4t-sdio-gateway]
+    depends_on:
+      keystone:
+        condition: service_healthy
+      sdio-federator:
+        condition: service_healthy
+    environment:
+      SDIO_GATEWAY_PORT: "8893"
+      OS_AUTH_URL: "http://keystone:5000"
+      SDIO_FEDERATOR_URL: http://sdio-federator:7070
+      SDIO_TOKEN: "${SDIO_TOKEN:-}"
+      # Who may create/pause/close channels. Reads: any valid token unless set.
+      SDIO_WRITE_ROLES: "${SDIO_WRITE_ROLES:-admin}"
+      SDIO_READ_ROLES: "${SDIO_READ_ROLES:-}"
+      # Audit records go to the same queue as the twin API and the proxy, so
+      # channel changes show up in the audit trail.
+      S4T_AMQP_HOST: "${S4T_AMQP_HOST:-rabbitmq}"
+      S4T_AMQP_USER: "${S4T_AMQP_USER:-openstack}"
+      S4T_AMQP_PASS: "${S4T_AMQP_PASS:-unime}"
+      S4T_AMQP_VHOST: "${S4T_AMQP_VHOST:-/}"
+      AUDIT_OPERATOR_QUEUE: "${AUDIT_OPERATOR_QUEUE:-s4t.audit.ingest}"
+      SDIO_FAIL_CLOSED: "${SDIO_FAIL_CLOSED:-0}"
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8893/health', timeout=3).status == 200 else 1)\""]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          memory: "${MEM_SDIO_GATEWAY:-128m}"
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "3" }
+
+  # ---------------------------------------------------------------- Horizon
+  # Remove these lines and restart iotronic-ui to drop the tab; nothing else
+  # refers to it.
+  iotronic-ui:
+    volumes:
+      - ./panels/iot_sdio:/usr/local/lib/python2.7/dist-packages/iotronic_ui/iot/iot_sdio:ro
+      - ./panels/_6007_iot_sdio_panel.py:/usr/share/openstack-dashboard/openstack_dashboard/enabled/_6007_iot_sdio_panel.py:ro
+    environment:
+      S4T_SDIO_GATEWAY_URL: "http://s4t-sdio-gateway:8893"
+      S4T_SDIO_WRITE_ROLES: "${SDIO_WRITE_ROLES:-admin}"
+
+volumes:
+  sdio_db_data:
+    name: sdio_db_data

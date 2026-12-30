@@ -157,6 +157,15 @@
   .dc-tele > div > span { display:block; font-size:11px; color:var(--sub); }
   .dc-tele a.dc-auto { display:block; font-size:11px; margin-top:2px; }
 
+  /* ---- prediction --------------------------------------------------------- */
+  .dc-predres { font-size:16px; font-weight:600; }
+  .dc-predres.warn { color:var(--warn); }
+  .dc-predbar { position:relative; height:10px; max-width:420px; margin:10px 0 4px;
+                background:#ececec; border:1px solid var(--line); }
+  .dc-predbar i { display:block; height:100%; background:#8a8a8a; }
+  .dc-predbar.warn i { background:var(--warn); }
+  .dc-predbar u { position:absolute; top:-4px; bottom:-4px; width:2px; background:var(--ink); }
+
   /* ---- commands ----------------------------------------------------------- */
   .dc-cmds { display:flex; gap:0; }
   .dc-grp { flex:1; padding:12px 14px; }
@@ -294,8 +303,10 @@
   var sel = null;                      // selected uuid
   var filter = "all", query = "";
   var twin = null;                     // latest twin status of the selected board
+  var twinError = "";                  // why `twin` could not be read
   var staged = {};                     // property -> value waiting for review
   var attrsOpen = false;                // keep the attributes open across refreshes
+  var groupsOpen = {};                 // same, for grouped measurements
   var cmdLog = {};                     // uuid -> commands run in this session
   var timers = [];
   var lastListOk = null;
@@ -415,7 +426,9 @@
         '<div class="m">' + esc(b.type || "board") + (b.lr_version ? " &middot; agent " + esc(b.lr_version) : "") + '</div>' +
         (b.twin ? '<div class="m">' + freshness(b) + '</div>' : '<div class="m dc-stale">no twin</div>') + '</div>' +
         '<div class="s"><span class="dc-stw ' + c + '">' + esc(stWord(b)) + '</span>' +
-        (p ? '<br><span class="dc-pend">' + p + ' pending</span>' : "") + '</div></div>';
+        (p ? '<br><span class="dc-pend">' + p + ' pending</span>' : "") +
+        ((b.prediction || {}).prediction === "late_life_warning"
+          ? '<br><span class="dc-pend">&#9888; late-life warning</span>' : "") + '</div></div>';
     }).join("");
   }
   $("dc-items").addEventListener("click", function (ev) {
@@ -442,7 +455,7 @@
 
   // ---------------------------------------------------------- the detail
   function select(uuid, keepFocus) {
-    if (sel !== uuid) { staged = {}; twin = null; }
+    if (sel !== uuid) { staged = {}; twin = null; twinError = ""; }
     sel = uuid;
     try { window.history.replaceState(null, "", "?board=" + encodeURIComponent(uuid)); } catch (e) {}
     renderList();
@@ -478,6 +491,10 @@
         '</div>' + attrsBlock(b) +
       '</div>' +
       '<div id="dc-banner"></div>' +
+      '<div class="dc-card" id="dc-predcard"><h4>Prediction <small>latest output of the prediction model for this machine</small>' +
+        '<span class="r"><span id="dc-pred-age"></span> &nbsp;<a class="btn btn-default btn-xs" href="board/' + encodeURIComponent(b.uuid) + '/predictions/"' +
+        ' title="Every prediction for this machine, with the reading it was made from">Prediction history &rarr;</a></span></h4>' +
+        '<div class="dc-body" id="dc-pred"></div></div>' +
       '<div class="dc-card"><h4>Desired state <small>what the machine is asked to be, through its digital twin</small>' +
         '<span class="r dc-sub" id="dc-twin-live"></span></h4>' +
         '<div class="dc-body" id="dc-twin"><span class="dc-sub">Loading&hellip;</span></div></div>' +
@@ -486,7 +503,7 @@
       '<div class="dc-card" id="dc-minecard" style="display:none"><h4>Your commands <small>this session, on this machine</small>' +
         '<span class="r"><a href="board/' + encodeURIComponent(b.uuid) + '/log/">Full activity log &rarr;</a></span></h4>' +
         '<div class="dc-body" id="dc-mine"></div></div>';
-    renderBanner(); renderCommands(); renderHistory();
+    renderBanner(); renderCommands(); renderHistory(); renderPrediction();
   }
 
   function lastAction(b) {
@@ -679,6 +696,68 @@
       '<b' + (bad ? ' style="color:#a3302b"' : "") + '>' + esc(ms.charAt(0).toUpperCase() + ms.slice(1)) +
       (bad && twin.reported.alarm_code ? " " + esc(twin.reported.alarm_code) : "") + '</b>';
   }
+  // ---- prediction ----------------------------------------------------------
+  // The twin keeps the latest prediction only; the history is in the activity
+  // log as prediction.write. The bearing model's fields get their own layout,
+  // and any other property a model writes is listed as it is.
+  var PRED_KNOWN = ["status", "prediction", "late_life_probability", "decision_threshold",
+                    "history_count", "history_required", "model_version", "source_timestamp", "written_at"];
+  var PRED_OLD_S = 300;                // a reading arrives every minute
+  function renderPrediction() {
+    var card = $("dc-predcard"), el = $("dc-pred"), p = (twin && twin.prediction) || {};
+    if (!card || !el) { return; }
+    // The card is always there, so "no prediction" is stated, not implied.
+    if (!Object.keys(p).length) {
+      var b = byId(sel);
+      $("dc-pred-age").innerHTML = "";
+      el.innerHTML = '<span class="dc-sub">' + (b && !b.twin ? "No twin for this machine, so no prediction."
+        : !twin ? (twinError ? "Prediction unavailable: " + esc(twinError) : "Loading&hellip;")
+        : "No prediction yet. A model has not written one for this machine.") + '</span>';
+      return;
+    }
+
+    var age = (Date.now() - new Date(p.written_at).getTime()) / 1000;
+    $("dc-pred-age").innerHTML = isNaN(age) ? "" : age > PRED_OLD_S
+      ? '<span class="dc-stale">not updated for ' + esc(ago(age).replace(" ago", "")) + '</span>'
+      : '<span class="dc-sub">written ' + esc(ago(Math.max(0, age))) + '</span>';
+
+    var h = "", score = p.late_life_probability, thr = p.decision_threshold;
+    var warn = p.prediction === "late_life_warning";
+    if (p.status === "warming_up") {
+      h += '<div class="dc-predres">Collecting readings: ' + esc(p.history_count) + ' of ' + esc(p.history_required) + '</div>' +
+           '<div class="dc-sub">The first prediction comes when the window is full.</div>';
+    } else if (p.prediction !== undefined) {
+      h += '<div class="dc-predres' + (warn ? " warn" : "") + '">' + (warn ? "&#9888; Late-life warning"
+           : p.prediction === "earlier_life" ? "Earlier life" : esc(show(p.prediction))) + '</div>';
+    }
+    if (typeof score === "number") {
+      h += '<div class="dc-predbar' + (warn ? " warn" : "") + '" aria-hidden="true"><i style="width:' +
+           Math.max(0, Math.min(100, score * 100)).toFixed(1) + '%"></i>' +
+           (typeof thr === "number" ? '<u style="left:' + Math.max(0, Math.min(100, thr * 100)).toFixed(1) + '%"></u>' : "") + '</div>' +
+           '<div>Late-life score <b class="dc-mono">' + score.toFixed(3) + '</b>' +
+           (typeof thr === "number" ? ' <span class="dc-sub">(warning from ' + esc(thr) + ')</span>' : "") + '</div>' +
+           '<div class="dc-sub" style="margin-top:4px">An estimate that the bearing is in the last 20 % of its life. ' +
+           'It does not confirm damage or say when to replace it.</div>';
+    }
+    var facts = [];
+    if (p.model_version) { facts.push(["Model", esc(p.model_version)]); }
+    if (p.status !== "warming_up" && p.history_count !== undefined) {
+      facts.push(["Readings used", esc(p.history_count) + " of " + esc(p.history_required)]);
+    }
+    if (p.source_timestamp) {
+      var d = new Date(p.source_timestamp);
+      facts.push(["Reading taken", esc(isNaN(d.getTime()) ? p.source_timestamp : d.toLocaleString())]);
+    }
+    Object.keys(p).sort().forEach(function (k) {
+      if (PRED_KNOWN.indexOf(k) < 0) { facts.push([esc(label(k)), esc(fmtNum(p[k])) + unitOf(k)]); }
+    });
+    if (facts.length) {
+      h += '<div class="dc-facts">' + facts.map(function (f) {
+        return '<div><span class="k">' + f[0] + '</span>' + f[1] + '</div>';
+      }).join("") + '</div>';
+    }
+    el.innerHTML = h;
+  }
   function renderTwin() {
     var el = $("dc-twin");
     if (!el || !twin) { return; }
@@ -732,6 +811,10 @@
       var a = ORDER.indexOf(x), b = ORDER.indexOf(y);
       return (a < 0 ? 999 : a) - (b < 0 ? 999 : b) || (x < y ? -1 : 1);
     });
+    // A property holding many values (the 33 vibration features) opens as a
+    // table instead of running through the grid as one line of JSON.
+    var groups = tele.filter(function (k) { return rp[k] !== null && typeof rp[k] === "object"; });
+    tele = tele.filter(function (k) { return groups.indexOf(k) < 0; });
     if (tele.length) {
       h += '<div class="dc-tele">' + tele.map(function (k) {
         var z = zone(k, rp[k]);
@@ -741,6 +824,11 @@
             encodeURIComponent(k) + '" title="Create an automated action on ' + esc(label(k)) + '">Automate&hellip;</a>' : "") + '</div>';
       }).join("") + '</div>';
     }
+    h += groups.map(function (k) {
+      return '<details class="dc-attrs" data-group="' + esc(k) + '"' + (groupsOpen[k] ? " open" : "") + '><summary>' +
+        esc(label(k)) + ' (' + Object.keys(rp[k]).length + ' values)</summary>' +
+        '<div class="dc-kvwrap">' + kvTable(rp[k], 0) + '</div></details>';
+    }).join("");
     // An alarm or an interlock comes FIRST: it is the one thing on this card
     // the operator must act on, and it explains why "run" is not reached.
     if (rp.alarm_code) {
@@ -815,19 +903,22 @@
       if (sel !== uuid) { return; }
       if (!r.ok) {
         $("dc-twin-live") && ($("dc-twin-live").innerHTML = '<span style="color:#a3302b">' + esc(r.data.error || ("error " + r.status)) + '</span>');
+        twinError = r.data.error || ("error " + r.status); renderPrediction();
         if (!twin && $("dc-twin")) { $("dc-twin").innerHTML = '<span class="dc-sub">' + esc(r.data.error || "Desired state unavailable.") + '</span>'; }
         return;
       }
       twin = r.data;
       if ($("dc-twin-live")) { $("dc-twin-live").textContent = "updated " + hhmmss(new Date()); }
       if ($("dc-f-rev") && twin.revision) { $("dc-f-rev").textContent = "revision " + twin.revision; }
-      renderTwin(); renderMachineState();
+      renderTwin(); renderPrediction(); renderMachineState();
     }).catch(function () {});
   }
 
   // "toggle" does not bubble, so listen in the capture phase.
   $("dc-detail").addEventListener("toggle", function (ev) {
-    if (ev.target.classList && ev.target.classList.contains("dc-attrs")) { attrsOpen = ev.target.open; }
+    var g = ev.target.getAttribute && ev.target.getAttribute("data-group");
+    if (g) { groupsOpen[g] = ev.target.open; }
+    else if (ev.target.classList && ev.target.classList.contains("dc-attrs")) { attrsOpen = ev.target.open; }
   }, true);
 
   // ---- your commands --------------------------------------------------------

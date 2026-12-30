@@ -30,20 +30,42 @@ USAGE
     ./s4t_mock_board.py <board_uuid> --host crossbar --profile cnc
     ./s4t_mock_board.py <board_uuid> --host crossbar --profile cnc --time-scale 60
 
+    # a bearing wearing out, for the prediction model: 52 recorded readings
+    # from the XJTU-SY dataset, one a minute, or one a second for a demo
+    ./s4t_mock_board.py <board_uuid> --host crossbar --profile bearing
+    ./s4t_mock_board.py <board_uuid> --host crossbar --profile bearing --fast
+
 PROFILES
 --------
     basic   the original: temperature drifts, `fan_on` is the only control
     cnc     the simulated CNC mill. Seed its nameplate on the twin once with
             scripts/seed_machine_profile.py so the allow list offers its
             controls.
+    bearing replays bearing_demo_input.csv from its first row: `timestamp` plus the 33 vibration
+            `features` the bearing model needs. The timestamps are always 60 s
+            apart, whatever --interval is, because the model rejects any other
+            spacing; the last one falls on the present.
+            --fast sends one reading a second. It first keeps reading 1 on
+            the twin for 10 s (--hold): run scripts/bearing_ml.py demo <uuid>
+            in that time. It makes the model poll fast enough, and clears the
+            board's history, which a second replay needs because the model
+            refuses readings older than the last one it saw.
 """
 
 import argparse
 import asyncio
+import csv
+import os
 import random
 import ssl
 import sys
 import time
+from datetime import datetime, timedelta, timezone
+
+BEARING_STEP = 60.0         # seconds between readings, fixed by the model
+BEARING_MIN_INTERVAL = 10.0  # the model polls every 5 s; faster would skip readings
+BEARING_FAST_INTERVAL = 1.0  # --fast; needs `bearing_ml.py demo` on the model's side
+BEARING_FAST_HOLD = 10.0     # --fast; time to start that command
 
 
 def insecure_ssl_context():
@@ -64,8 +86,24 @@ async def publish(session, topic, **kwargs):
         await result
 
 
+def bearing_readings(path, interval, now):
+    """The recorded readings with new timestamps: BEARING_STEP apart, and
+    placed so that the last one is sent at the moment it claims to be from."""
+    with open(path, newline="") as f:
+        rows = [{k: float(v) for k, v in row.items() if k != "timestamp"}
+                for row in csv.DictReader(f)]
+    start = now - timedelta(seconds=(BEARING_STEP - interval) * (len(rows) - 1))
+    return [{"timestamp": (start + timedelta(seconds=BEARING_STEP * i))
+             .strftime("%Y-%m-%dT%H:%M:%SZ"), "features": features}
+            for i, features in enumerate(rows)]
+
+
 def build_component(args, state, machine=None):
     from autobahn.asyncio.component import Component
+
+    replay = []
+    if args.profile == "bearing":
+        replay = bearing_readings(args.replay, args.interval, datetime.now(timezone.utc))
 
     comp = Component(
         transports=[{
@@ -104,6 +142,30 @@ def build_component(args, state, machine=None):
         await session.subscribe(lambda delta: apply_delta(delta),
                                 f"s4t.command.{args.board_uuid}.apply")
         print(f"[board] listening on s4t.command.{args.board_uuid}.apply")
+
+        if args.profile == "bearing":
+            # `replay` lives outside this handler, so a reconnect carries on
+            # where it stopped instead of starting the bearing's life again.
+            while replay:
+                reading = replay[0]
+                await publish(session,
+                              f"s4t.telemetry.{args.board_uuid}.report",
+                              board_uuid=args.board_uuid,
+                              state=dict(state, **reading),
+                              ts=reading["timestamp"])
+                replay.pop(0)          # only once it was really sent
+                print(f"[bearing] {reading['timestamp']}  "
+                      f"h_rms {reading['features']['h_rms']:.2f} g  "
+                      f"v_rms {reading['features']['v_rms']:.2f} g  "
+                      f"{len(replay)} left")
+                if args.hold:
+                    print(f"[bearing] holding this first reading for {args.hold:g} s. Now run:\n"
+                          f"          python3 scripts/bearing_ml.py demo {args.board_uuid}")
+                    await asyncio.sleep(args.hold)
+                    args.hold = 0
+                await asyncio.sleep(args.interval)
+            print("[bearing] replay finished, Ctrl-C to stop")
+            return
 
         tick = 0
         last_alarm = ""
@@ -151,7 +213,8 @@ def main(argv=None):
     p.add_argument("--host", default="localhost")
     p.add_argument("--port", type=int, default=8181)
     p.add_argument("--realm", default="s4t")
-    p.add_argument("--interval", type=float, default=5.0, help="Seconds between reports")
+    p.add_argument("--interval", type=float, default=None,
+                   help="Seconds between reports (default 5; bearing: 60, at least 10)")
     p.add_argument("--start-temp", type=float, default=21.0)
     p.add_argument("--drift", type=float, default=0.5,
                    help="Maximum random change per report")
@@ -159,18 +222,40 @@ def main(argv=None):
                    help="Inject a fault spike every N reports. 0 disables. "
                         "Useful for testing anomaly detection in Phase 3.")
     p.add_argument("--spike", type=float, default=25.0, help="Size of the spike")
-    p.add_argument("--profile", choices=("basic", "cnc"), default="basic",
-                   help="basic: temperature and fan_on. cnc: a simulated CNC mill")
+    p.add_argument("--profile", choices=("basic", "cnc", "bearing"), default="basic",
+                   help="basic: temperature and fan_on. cnc: a simulated CNC mill. "
+                        "bearing: recorded vibration readings for the prediction model")
+    p.add_argument("--replay",
+                   default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                        "bearing_demo_input.csv"),
+                   help="bearing only: CSV with a timestamp and the 33 features")
+    p.add_argument("--fast", action="store_true",
+                   help="bearing only: one reading a second, timestamps still 60 s apart")
+    p.add_argument("--hold", type=float, default=None,
+                   help="bearing only: seconds to keep the first reading before "
+                        "continuing (default 0; with --fast 10)")
     p.add_argument("--time-scale", type=float, default=10.0,
                    help="cnc only: machine seconds per real second (default 10)")
     p.add_argument("--seed", type=int, default=None,
                    help="cnc only: make the run repeatable")
     args = p.parse_args(argv)
 
-    state = {"temperature": args.start_temp, "fan_on": False}
+    if args.fast and (args.profile != "bearing" or args.interval is not None):
+        p.error("--fast is for --profile bearing, and sets the interval itself")
+    if args.hold is None:
+        args.hold = BEARING_FAST_HOLD if args.fast else 0
+    if args.fast:
+        args.interval = BEARING_FAST_INTERVAL
+    if args.interval is None:
+        args.interval = BEARING_STEP if args.profile == "bearing" else 5.0
+    if args.profile == "bearing" and not args.fast \
+            and not BEARING_MIN_INTERVAL <= args.interval <= BEARING_STEP:
+        p.error("--profile bearing needs --interval between %g and %g, or --fast"
+                % (BEARING_MIN_INTERVAL, BEARING_STEP))
+
+    state = {} if args.profile == "bearing" else {"temperature": args.start_temp, "fan_on": False}
     machine = None
     if args.profile == "cnc":
-        import os
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         from s4t_machine_model import CncMill
         machine = CncMill(seed=args.seed)

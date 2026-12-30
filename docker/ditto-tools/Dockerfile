@@ -28,6 +28,7 @@ COPY scripts/s4t_ditto_bridge.py ./
 COPY scripts/s4t_ditto_provisioner.py ./
 COPY scripts/s4t_mock_board.py ./
 COPY scripts/s4t_machine_model.py ./
+COPY scripts/bearing_demo_input.csv ./
 COPY scripts/s4t_audit_logger.py ./
 COPY scripts/s4t_audit_proxy.py ./
 COPY scripts/s4t_dashboard.py ./

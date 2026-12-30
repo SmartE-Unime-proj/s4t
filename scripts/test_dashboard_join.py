@@ -61,7 +61,8 @@ BOARDS = [
 THINGS = [
     {"thingId": "s4t:aaa", "_revision": 412, "_modified": ago(5),
      "features": {"telemetry": {"properties": {"temperature": 21.5},
-                                "desiredProperties": {"fan_on": True}}}},
+                                "desiredProperties": {"fan_on": True}},
+                  "prediction": {"properties": {"prediction": "late_life_warning"}}}},
     {"thingId": "s4t:bbb", "_revision": 8, "_modified": ago(900),
      "features": {"telemetry": {"properties": {"temperature": 19.0}}}},
     # a twin in another namespace must not be joined onto our boards
@@ -91,6 +92,12 @@ print("join: namespace is respected")
 # plausible-looking temperature from a completely different system.
 check("s4t twin wins over the foreign one",
       by_uuid["aaa"]["twin"]["telemetry"], {"temperature": 21.5})
+
+print("prediction: carried through, and absent is not invented")
+check("a model's output reaches the row",
+      by_uuid["aaa"]["twin"]["prediction"], {"prediction": "late_life_warning"})
+check("a twin without one has none", by_uuid["bbb"]["twin"]["prediction"], None)
+check("a board without a twin has none", by_uuid["ccc"]["twin"]["prediction"], None)
 
 print("staleness")
 check("recent reading is not stale", by_uuid["aaa"]["twin"]["stale"], False)

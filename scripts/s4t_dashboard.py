@@ -148,8 +148,8 @@ def twin_view(thing, now=None, stale_after=120.0):
     """The part of a twin the screen actually shows."""
     if not thing:
         return {"present": False, "revision": None, "telemetry": None,
-                "desired": None, "last_change": None, "age_seconds": None,
-                "stale": None}
+                "desired": None, "prediction": None, "last_change": None,
+                "age_seconds": None, "stale": None}
     feats = thing.get("features") or {}
     tele = (feats.get("telemetry") or {})
     meta = thing.get("_metadata") or {}
@@ -161,6 +161,7 @@ def twin_view(thing, now=None, stale_after=120.0):
         "revision": thing.get("_revision"),
         "telemetry": tele.get("properties"),
         "desired": tele.get("desiredProperties"),
+        "prediction": (feats.get("prediction") or {}).get("properties"),
         "attributes": thing.get("attributes"),
         "features": sorted(feats.keys()),
         "last_change": last,
@@ -322,7 +323,8 @@ ACTIVITY_CATEGORIES = {
     "telemetry": ("telemetry.%",),
     "software":  ("plugin.%", "service.%"),
     "admin":     ("board.create", "board.update", "board.delete"),
-    "system":    ("twin.%", "prediction.%", "api.%"),
+    "predictions": ("prediction.%",),
+    "system":    ("twin.%", "api.%"),
 }
 ACTIVITY_ACTORS = ("human", "device", "system", "unknown")
 ACTIVITY_OUTCOMES = ("success", "failure")
@@ -348,6 +350,7 @@ def build_board_events_query(uuid, params, now=None):
                         message is findable)
         category        one of ACTIVITY_CATEGORIES
         hide_telemetry  "1" drops telemetry.* unless category is telemetry
+        hide_predictions  "1" drops prediction.* unless category is predictions
         actor           one of ACTIVITY_ACTORS
         outcome         success | failure
         operator        exact Keystone user name
@@ -365,6 +368,8 @@ def build_board_events_query(uuid, params, now=None):
         args.extend(pats)
     if params.get("hide_telemetry") in ("1", "true") and cat != "telemetry":
         where.append("machine_action NOT LIKE 'telemetry.%'")
+    if params.get("hide_predictions") in ("1", "true") and cat != "predictions":
+        where.append("machine_action NOT LIKE 'prediction.%'")
 
     if params.get("actor") in ACTIVITY_ACTORS:
         where.append("actor_type = ?")
@@ -440,6 +445,106 @@ def search_board_events(store, uuid, params, now=None):
         "operators": operators,
         "limit": limit,
     }
+
+
+# =========================================================================
+# Prediction history: each prediction next to the reading it was made from
+# =========================================================================
+# The twin keeps only the latest of each. The audit log keeps every
+# telemetry.report and every prediction.write in full, so the history is a
+# join over it and nothing new is stored. The key is the reading's own time:
+# the device's `timestamp`, which the model sends back as `source_timestamp`.
+PREDICTION_PAGE = 100
+PREDICTION_PAGE_MAX = 500
+PREDICTION_SCAN = 5000      # most telemetry records read to pair one page
+
+
+def reading_key(ts):
+    """One form for '...Z' and '...+00:00', or None if it is not a time."""
+    dt = _parse_iso(ts) if isinstance(ts, str) else None
+    if dt is None or dt.tzinfo is None:
+        return None
+    return dt.astimezone(timezone.utc).isoformat()
+
+
+def prediction_history(store, uuid, params):
+    """One page of a board's predictions, newest first, each with its reading.
+
+    One write leaves two records, the model's own (from s4t-twin-api) and
+    Ditto's, and a retried write leaves more, so records with the same reading
+    time AND the same result are one row. The time alone is not enough: two
+    replays of a data set can give different readings the same time. Refused
+    writes are left out: they never reached the twin. `telemetry` is None when the log does
+    not hold the reading, rather than borrowing the nearest one.
+    """
+    def number(name, default):
+        try:
+            return int(params.get(name) or default)
+        except (TypeError, ValueError):
+            return default
+    limit = max(1, min(number("limit", PREDICTION_PAGE), PREDICTION_PAGE_MAX))
+    before = number("before_seq", 0)
+
+    where, args = "machine_id = ? AND machine_action = 'prediction.write'", [uuid]
+    if before > 0:
+        where += " AND sequence < ?"
+        args.append(before)
+    rows, seen, next_before = [], set(), None
+    # Two records a write, and room for refused ones.
+    fetched = store.db.execute(
+        "SELECT sequence, record FROM audit_events WHERE " + where +
+        " ORDER BY sequence DESC LIMIT ?", args + [limit * 3 + 3]).fetchall()
+    for seq, blob in fetched:
+        try:
+            action = json.loads(blob).get("action") or {}
+        except (ValueError, TypeError):
+            continue
+        props = (action.get("detail") or {}).get("properties")
+        if action.get("outcome") == "failure" or not isinstance(props, dict) or not props:
+            continue
+        source = reading_key(props.get("source_timestamp"))
+        written = props.get("written_at")
+        same = (source or written, json.dumps(
+            {k: v for k, v in props.items() if k != "written_at"}, sort_keys=True))
+        if same in seen:
+            continue
+        if len(rows) == limit:
+            next_before = seq + 1
+            break
+        seen.add(same)
+        rows.append({"key": written or str(seq), "sequence": seq,
+                     "reading_time": source, "written_at": written,
+                     "prediction": props, "telemetry": None})
+    if next_before is None and len(fetched) == limit * 3 + 3:
+        next_before = fetched[-1][0]
+
+    # Both lists run newest first, so where two rows share a reading time the
+    # newer one takes the newer reading.
+    waiting = {}
+    for r in rows:
+        if r["reading_time"]:
+            waiting.setdefault(r["reading_time"], []).append(r)
+    if waiting:
+        # A reading is always logged before a prediction made from it can be,
+        # give or take the two queues, hence the small margin.
+        for (blob,) in store.db.execute(
+                "SELECT record FROM audit_events WHERE machine_id = ? "
+                "AND machine_action = 'telemetry.report' AND sequence < ? "
+                "ORDER BY sequence DESC LIMIT ?",
+                (uuid, rows[0]["sequence"] + 50, PREDICTION_SCAN)):
+            try:
+                detail = (json.loads(blob).get("action") or {}).get("detail") or {}
+            except (ValueError, TypeError):
+                continue
+            key = reading_key(detail.get("timestamp")) if isinstance(detail, dict) else None
+            if key in waiting:
+                waiting[key].pop(0)["telemetry"] = detail
+                if not waiting[key]:
+                    del waiting[key]
+                if not waiting:
+                    break
+    return {"rows": rows, "has_more": next_before is not None,
+            "next_before": next_before, "limit": limit}
 
 
 def read_audit(store):
@@ -551,6 +656,20 @@ def make_dashboard_app(store, cfg=None):
                                      status=500)
         return web.json_response(out)
 
+    async def board_predictions(request):
+        """One board's predictions with their readings, newest first."""
+        uuid = request.match_info["uuid"]
+        loop = asyncio.get_running_loop()
+        try:
+            out = await loop.run_in_executor(
+                None, prediction_history, store, uuid, dict(request.query))
+        except Exception as exc:
+            LOG.warning("prediction history failed for %s: %s", uuid, exc)
+            return web.json_response({"rows": [], "has_more": False,
+                                      "error": "prediction history failed"},
+                                     status=500)
+        return web.json_response(out)
+
     async def health(request):
         return web.json_response({"status": "ok"})
 
@@ -559,6 +678,7 @@ def make_dashboard_app(store, cfg=None):
         web.get("/data", data),
         web.get("/board/{uuid}", board),
         web.get("/board/{uuid}/events", board_events),
+        web.get("/board/{uuid}/predictions", board_predictions),
         web.get("/health", health),
     ])
     return app

@@ -28,6 +28,11 @@ urlpatterns = [
     url(r'^board/' + UUID + r'/activity/$', views.board_activity, name='activity'),
     # The same records as a page of their own: the machine's activity log.
     url(r'^board/' + UUID + r'/log/$', views.ActivityView.as_view(), name='log'),
+    # Predictions with the reading each was made from: the page and its data.
+    url(r'^board/' + UUID + r'/predictions/$', views.PredictionsView.as_view(),
+        name='predictions'),
+    url(r'^board/' + UUID + r'/predictions/data/$', views.board_predictions,
+        name='predictions_data'),
     # Twin actions, relayed server side to s4t-twin-api.
     url(r'^board/' + UUID + r'/twin/$', views.twin_status, name='twin'),
     url(r'^board/' + UUID + r'/twin/set/$', views.twin_set, name='twin_set'),

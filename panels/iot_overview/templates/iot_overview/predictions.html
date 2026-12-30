@@ -1,0 +1,291 @@
+{% extends 'base.html' %}
+{% load i18n %}
+
+{% comment %}
+  One machine's prediction history: every prediction beside the reading it was
+  made from, from the audit log. Opened from the Prediction card on the IoT
+  Overview and from the activity log.
+
+  * One row is one reading. A row opens to show every value the device sent.
+  * The chart runs in the order the readings arrived, not on a time axis:
+    replaying a data set twice gives overlapping reading times, and the line
+    would jump back and forth. It breaks where the model was collecting
+    readings and had no score.
+  * Live updates run only on the first page, as in the activity log.
+{% endcomment %}
+
+{% block title %}{% trans "Prediction history" %}{% endblock %}
+
+{% block page_header %}
+  <hr class="header_rule">
+  <h1>{% trans "Prediction history" %}</h1>
+{% endblock page_header %}
+
+{% block main %}
+<style>
+  .ph { --ink:#222; --sub:#6b6b6b; --line:#dcdcdc; --soft:#f5f5f5; --warn:#8a5a00; --bad:#a3302b; color:var(--ink); }
+  .ph * { box-sizing:border-box; }
+  .ph-mono { font-family: Menlo, Consolas, monospace; font-size:12px; }
+  .ph-sub { color:var(--sub); }
+  .ph-card { border:1px solid var(--line); background:#fff; margin-bottom:14px; }
+  .ph-head { display:flex; gap:16px; align-items:center; flex-wrap:wrap; padding:12px 14px; }
+  .ph-head h3 { margin:0; font-size:20px; }
+  .ph-head .r { margin-left:auto; display:flex; gap:8px; }
+  .ph-card > h4 { margin:0; padding:10px 14px; font-size:14px; font-weight:600; background:var(--soft);
+                  border-bottom:1px solid var(--line); }
+  .ph-card > h4 small { font-weight:400; color:var(--sub); }
+  .ph-chart { padding:10px 14px; }
+  .ph-chart svg { display:block; width:100%; height:200px; }
+  .ph-chart text { font-size:11px; fill:#6b6b6b; }
+  .ph-status { display:flex; gap:12px; align-items:center; padding:8px 14px; font-size:12px; border-bottom:1px solid #eee; }
+  .ph-status .r { margin-left:auto; }
+  .ph-tbl { width:100%; font-size:12px; table-layout:fixed; }
+  .ph-tbl th { font-size:11px; text-transform:uppercase; letter-spacing:.04em; color:var(--sub); font-weight:600;
+               padding:7px 10px; border-bottom:1px solid var(--line); text-align:left; }
+  .ph-tbl td { padding:6px 10px; border-bottom:1px solid #f0f0f0; vertical-align:top; overflow-wrap:anywhere; }
+  .ph-tbl tr.ph-row { cursor:pointer; }
+  .ph-tbl tr.ph-row:hover td { background:#fafafa; }
+  .ph-tbl tr.open td { background:#f3f7fb; }
+  .ph-warn { color:var(--warn); font-weight:600; }
+  .ph-more td { background:#fbfbfb; padding:10px 14px 14px; }
+  .ph-more h5 { margin:0 0 6px; font-size:11px; text-transform:uppercase; letter-spacing:.05em; color:var(--sub); font-weight:600; }
+  .ph-vals { display:grid; grid-template-columns:repeat(auto-fill, minmax(210px, 1fr)); gap:4px 18px; margin-bottom:12px; }
+  .ph-vals span { display:block; font-size:11px; color:var(--sub); }
+  .ph-foot { padding:10px 14px; text-align:right; }
+  .ph-empty { padding:24px 14px; color:var(--sub); }
+</style>
+
+<div class="ph">
+{% if error %}
+  <div class="alert alert-warning"><strong>{% trans "The dashboard aggregator could not be reached." %}</strong>
+    <span class="ph-mono">{{ error }}</span></div>
+{% endif %}
+
+<div class="ph-card ph-head">
+  <div><h3>{{ board.name }}</h3><div class="ph-mono ph-sub">{{ board.uuid }}</div></div>
+  <div class="r">
+    <a class="btn btn-default btn-sm" href="../log/">{% trans "Activity log" %}</a>
+    <a class="btn btn-default btn-sm" href="{{ back_url }}">&larr; {% trans "Back to the machine" %}</a>
+  </div>
+</div>
+
+<div class="ph-card" id="ph-chartcard" style="display:none">
+  <h4>{% trans "Late-life score" %} <small>{% trans "in the order the readings arrived, for the rows below" %}</small></h4>
+  <div class="ph-chart" id="ph-chart"></div>
+</div>
+
+<div class="ph-card">
+  <h4>{% trans "Readings and predictions" %} <small>{% trans "select a row for every value the device sent" %}</small></h4>
+  <div class="ph-status">
+    <span id="ph-count" class="ph-sub"></span>
+    <span class="r ph-sub" id="ph-live"></span>
+    <button type="button" class="btn btn-default btn-xs" id="ph-csv">{% trans "Export shown (CSV)" %}</button>
+  </div>
+  <div id="ph-body"><div class="ph-empty">{% trans "Loading..." %}</div></div>
+  <div class="ph-foot" id="ph-foot"></div>
+</div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+  var CFG = {{ config_json|safe }};
+  var rows = [], pages = 0, next = null, more = false, busy = false, err = "", open = {};
+  var KNOWN = ["status", "prediction", "late_life_probability", "decision_threshold", "history_count",
+               "history_required", "source_timestamp", "written_at", "model_version"];
+
+  function $(id) { return document.getElementById(id); }
+  function esc(s) {
+    return String(s === null || s === undefined ? "" : s)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  }
+  function time(ts) {
+    var d = new Date(ts);
+    return !ts || isNaN(d.getTime()) ? "-" :
+      d.toLocaleDateString(undefined, {month: "short", day: "numeric"}) + " " + d.toTimeString().slice(0, 8);
+  }
+  function score(r) {
+    var s = r.prediction.late_life_probability;
+    return typeof s === "number" ? s : null;
+  }
+  function isWarn(r) { return r.prediction.prediction === "late_life_warning"; }
+  function features(r) { return (r.telemetry && r.telemetry.features) || {}; }
+  function rms(r, axis) {
+    var v = features(r)[axis + "_rms"];
+    return typeof v === "number" ? v.toFixed(2) : "-";
+  }
+  function result(r) {
+    var p = r.prediction;
+    if (p.status === "warming_up") {
+      return '<span class="ph-sub">Collecting readings: ' + esc(p.history_count) + ' of ' + esc(p.history_required) + '</span>';
+    }
+    if (isWarn(r)) { return '<span class="ph-warn">&#9888; Late-life warning</span>'; }
+    if (p.prediction === "earlier_life") { return "Earlier life"; }
+    if (p.prediction !== undefined) { return esc(p.prediction); }
+    // another model: list what it wrote
+    return '<span class="ph-mono">' + Object.keys(p).filter(function (k) { return KNOWN.indexOf(k) < 0; })
+      .sort().map(function (k) { return esc(k) + "=" + esc(p[k]); }).join(", ") + '</span>';
+  }
+  // A nested value (features) is flattened; everything else is shown as sent.
+  function values(obj) {
+    var out = [];
+    Object.keys(obj || {}).sort().forEach(function (k) {
+      var v = obj[k];
+      if (v && typeof v === "object" && !Array.isArray(v)) {
+        Object.keys(v).sort().forEach(function (n) { out.push([n, v[n]]); });
+      } else { out.push([k, v]); }
+    });
+    return '<div class="ph-vals">' + out.map(function (x) {
+      return '<div><span>' + esc(x[0]) + '</span><b class="ph-mono">' +
+        esc(x[1] !== null && typeof x[1] === "object" ? JSON.stringify(x[1]) : x[1]) + '</b></div>';
+    }).join("") + '</div>';
+  }
+
+  function chart() {
+    var list = rows.slice().reverse(), scored = list.filter(function (r) { return score(r) !== null; });
+    $("ph-chartcard").style.display = scored.length > 1 ? "" : "none";
+    if (scored.length < 2) { return; }
+    var W = Math.max(400, $("ph-chart").clientWidth - 28), H = 200, L = 34, R = 10, T = 10, B = 24;
+    function x(i) { return L + (W - L - R) * (list.length > 1 ? i / (list.length - 1) : 0); }
+    function y(v) { return T + (H - T - B) * (1 - Math.max(0, Math.min(1, v))); }
+    var s = "", thr = scored[scored.length - 1].prediction.decision_threshold, seg = [], paths = "";
+    [0, 0.5, 1].forEach(function (v) {
+      s += '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + y(v) + '" y2="' + y(v) + '" stroke="#ececec"/>' +
+           '<text x="' + (L - 6) + '" y="' + (y(v) + 4) + '" text-anchor="end">' + v + '</text>';
+    });
+    if (typeof thr === "number") {
+      s += '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + y(thr) + '" y2="' + y(thr) + '" stroke="#8a5a00" stroke-dasharray="4 3"/>' +
+           '<text x="' + (L + 4) + '" y="' + (y(thr) - 5) + '" style="fill:#8a5a00">warning from ' + esc(thr) + '</text>';
+    }
+    function flush() {
+      if (seg.length > 1) { paths += '<polyline fill="none" stroke="#2a6496" stroke-width="2" points="' + seg.join(" ") + '"/>'; }
+      seg = [];
+    }
+    var dots = "";
+    list.forEach(function (r, i) {
+      var v = score(r);
+      if (v === null) { flush(); return; }
+      seg.push(x(i).toFixed(1) + "," + y(v).toFixed(1));
+      var tip = '<title>' + esc(time(r.reading_time)) + "  score " + v.toFixed(3) + '</title>';
+      // a warning differs in shape as well as colour
+      dots += isWarn(r)
+        ? '<rect x="' + (x(i) - 3.5).toFixed(1) + '" y="' + (y(v) - 3.5).toFixed(1) + '" width="7" height="7" fill="#8a5a00">' + tip + '</rect>'
+        : '<circle cx="' + x(i).toFixed(1) + '" cy="' + y(v).toFixed(1) + '" r="3" fill="#2a6496">' + tip + '</circle>';
+    });
+    flush();
+    s += paths + dots +
+      '<text x="' + L + '" y="' + (H - 6) + '">' + esc(time(list[0].reading_time)) + '</text>' +
+      '<text x="' + (W - R) + '" y="' + (H - 6) + '" text-anchor="end">' + esc(time(list[list.length - 1].reading_time)) + '</text>';
+    $("ph-chart").innerHTML = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Late-life score of each reading">' + s + '</svg>';
+  }
+
+  function render() {
+    var h;
+    if (err && !rows.length) { h = '<div class="ph-empty" style="color:#a3302b">' + esc(err) + '</div>'; }
+    else if (!rows.length) { h = '<div class="ph-empty">No prediction has been recorded for this machine yet.</div>'; }
+    else {
+      h = '<table class="ph-tbl"><colgroup><col style="width:22%"><col style="width:14%"><col style="width:14%"><col style="width:12%"><col></colgroup>' +
+        '<thead><tr><th>Reading taken</th><th>Horizontal RMS (g)</th><th>Vertical RMS (g)</th><th>Score</th><th>Result</th></tr></thead><tbody>' +
+        rows.map(function (r) {
+          var s = score(r), o = open[r.key];
+          var tr = '<tr class="ph-row' + (o ? " open" : "") + '" data-key="' + esc(r.key) + '" tabindex="0" aria-expanded="' + (!!o) + '">' +
+            '<td>' + esc(time(r.reading_time || r.written_at)) + '</td>' +
+            '<td class="ph-mono">' + rms(r, "h") + '</td><td class="ph-mono">' + rms(r, "v") + '</td>' +
+            '<td class="ph-mono">' + (s === null ? "-" : s.toFixed(3)) + '</td><td>' + result(r) + '</td></tr>';
+          if (o) {
+            tr += '<tr class="ph-more"><td colspan="5"><h5>What the device sent</h5>' +
+              (r.telemetry ? values(r.telemetry) : '<p class="ph-sub">The audit log does not hold this reading.</p>') +
+              '<h5>What the model answered</h5>' + values(r.prediction) + '</td></tr>';
+          }
+          return tr;
+        }).join("") + '</tbody></table>';
+    }
+    $("ph-body").innerHTML = h;
+    $("ph-count").textContent = rows.length + (rows.length === 1 ? " reading" : " readings") + " shown" +
+      (more ? ", older ones available" : rows.length ? ", end of history" : "");
+    $("ph-foot").innerHTML =
+      (pages > 1 ? '<button type="button" class="btn btn-default btn-sm" id="ph-latest">Back to latest</button> ' : "") +
+      (more ? '<button type="button" class="btn btn-default btn-sm" id="ph-older">' + (busy ? "Loading&hellip;" : "Load 100 older") + '</button>' : "");
+    $("ph-live").textContent = pages > 1 ? "live updates paused while you browse older readings"
+      : err ? err : "live, updated " + new Date().toTimeString().slice(0, 8);
+    chart();
+  }
+
+  function get(before) {
+    return fetch("data/?limit=100" + (before ? "&before_seq=" + encodeURIComponent(before) : ""),
+                 {credentials: "same-origin", headers: {"X-Requested-With": "XMLHttpRequest"}})
+      .then(function (r) {
+        if (!r.ok) { throw new Error("HTTP " + r.status); }
+        return r.json();
+      });
+  }
+  function load(force) {
+    if (pages > 1 && !force) { return; }
+    get().then(function (d) {
+      if (pages > 1 && !force) { return; }
+      err = d.error || "";
+      if (!err) { rows = d.rows || []; more = !!d.has_more; next = d.next_before; pages = 1; }
+      render();
+    }).catch(function (e) { err = "Prediction history unavailable: " + e.message; render(); });
+  }
+  function older() {
+    if (busy || !next) { return; }
+    busy = true; pages++; render();
+    get(next).then(function (d) {
+      busy = false;
+      if (d.error) { err = d.error; pages--; render(); return; }
+      var have = {}; rows.forEach(function (r) { have[r.key] = true; });
+      rows = rows.concat((d.rows || []).filter(function (r) { return !have[r.key]; }));
+      more = !!d.has_more; next = d.next_before; render();
+    }).catch(function (e) { busy = false; pages--; err = "Prediction history unavailable: " + e.message; render(); });
+  }
+
+  function toggle(tr) {
+    var k = tr.getAttribute("data-key");
+    if (open[k]) { delete open[k]; } else { open[k] = true; }
+    render();
+  }
+  $("ph-body").addEventListener("click", function (ev) {
+    var tr = ev.target.closest ? ev.target.closest("tr.ph-row") : null;
+    if (tr) { toggle(tr); }
+  });
+  $("ph-body").addEventListener("keydown", function (ev) {
+    if (ev.key === "Enter" && ev.target.classList.contains("ph-row")) { toggle(ev.target); }
+  });
+  $("ph-foot").addEventListener("click", function (ev) {
+    if (ev.target.id === "ph-older") { older(); }
+    if (ev.target.id === "ph-latest") { pages = 0; load(true); }
+  });
+  window.addEventListener("resize", chart);
+
+  // One line per reading: the prediction's fields, then every measured value.
+  $("ph-csv").addEventListener("click", function () {
+    function cell(v) {
+      var s = String(v === null || v === undefined ? "" : v);
+      // A leading = + - @ makes a spreadsheet treat TEXT as a formula.
+      if (typeof v !== "number" && /^[=+\-@]/.test(s)) { s = "'" + s; }
+      return '"' + s.replace(/"/g, '""') + '"';
+    }
+    var pk = {}, fk = {};
+    rows.forEach(function (r) {
+      Object.keys(r.prediction).forEach(function (k) { pk[k] = 1; });
+      Object.keys(features(r)).forEach(function (k) { fk[k] = 1; });
+    });
+    pk = Object.keys(pk).sort(); fk = Object.keys(fk).sort();
+    var lines = [["reading_time_utc"].concat(pk, fk).map(cell).join(",")].concat(rows.map(function (r) {
+      return [r.reading_time].concat(pk.map(function (k) { return r.prediction[k]; }),
+                                     fk.map(function (k) { return features(r)[k]; })).map(cell).join(",");
+    }));
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([lines.join("\r\n") + "\r\n"], {type: "text/csv;charset=utf-8"}));
+    a.download = (CFG.name || CFG.uuid).replace(/[^A-Za-z0-9_.-]+/g, "_") + "_predictions.csv";
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+  });
+
+  load();
+  setInterval(load, 6000);
+})();
+</script>
+{% endblock %}

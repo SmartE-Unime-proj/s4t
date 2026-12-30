@@ -163,5 +163,48 @@ check("search is combined with filters",
 check("another board's records never appear",
       [e["machine"]["id"] for e in run(q="reboot")["events"]], [B])
 
+print("predictions: hidden on request, and a category of their own")
+T1, T2 = "2026-11-01T21:00:00", "2026-11-01T21:01:00"
+def pair(ts, score, reading=True):
+    if reading:
+        st.add(B, "telemetry.report", "device", 0,
+               detail={"timestamp": ts + "Z", "features": {"h_rms": score * 10}})
+    d = {"properties": {"source_timestamp": ts + "+00:00", "late_life_probability": score,
+                        "written_at": ts + ".5Z"}}
+    st.add(B, "prediction.write", "service", 0, operator="bearing-ml", detail=d)
+    st.add(B, "prediction.write", "system", 0, detail=d)      # Ditto's own record
+pair(T1, 0.1)
+pair(T2, 0.6)
+check("category", len(run(category="predictions")["events"]), 4)
+check("hidden", "prediction.write" in actions(run(hide_predictions="1", hide_telemetry="1")), False)
+check("hide is ignored when you ASK for them",
+      len(run(category="predictions", hide_predictions="1")["events"]), 4)
+check("no longer in system", actions(run(category="system")), ["twin.update"])
+
+print("prediction history: every prediction beside its own reading")
+def hist(**p):
+    return dash.prediction_history(st, B, p)
+h = hist()
+check("two records of one write are one row", len(h["rows"]), 2)
+check("newest first", [r["prediction"]["late_life_probability"] for r in h["rows"]], [0.6, 0.1])
+check("paired by the reading's time, Z or +00:00",
+      [r["telemetry"]["features"]["h_rms"] for r in h["rows"]], [6.0, 1.0])
+p1 = hist(limit=1)
+p2 = hist(limit=1, before_seq=p1["next_before"])
+check("paging neither repeats nor skips",
+      [p1["rows"][0]["key"] == h["rows"][0]["key"], p2["rows"][0]["key"] == h["rows"][1]["key"],
+       p1["has_more"], p2["has_more"]], [True, True, True, False])
+pair("2026-11-01T21:02:00", 0.7, reading=False)
+check("a reading missing from the log stays missing", hist()["rows"][0]["telemetry"], None)
+st.add(B, "prediction.write", "service", 0, outcome="failure",
+       detail={"properties": {"late_life_probability": 1, "written_at": "x"}})
+check("a refused write is not history", len(hist()["rows"]), 3)
+pair(T1, 0.3)
+check("a replay reusing a reading time is a row of its own",
+      [(r["prediction"]["late_life_probability"], r["telemetry"]["features"]["h_rms"])
+       for r in hist()["rows"] if r["reading_time"].startswith(T1)], [(0.3, 3.0), (0.1, 1.0)])
+check("another board has none", dash.prediction_history(st, OTHER, {})["rows"], [])
+check("nonsense parameters are ignored", len(hist(limit="x", before_seq="y")["rows"]), 4)
+
 print(f"\n  {PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

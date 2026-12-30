@@ -7,7 +7,8 @@
 
   * The filters are kept in the address, so a filtered view can be bookmarked
     or sent to a colleague, and the browser's back button returns to it.
-  * Telemetry is hidden by default: on a real device it is almost every row.
+  * Telemetry and predictions are hidden by default: on a real device they are
+    almost every row. Predictions have a page of their own.
   * Clicking a row opens its full detail; "Related records" finds every
     record that shares its correlation id (an operator's twin write and the
     change Ditto recorded for it, for example).
@@ -90,6 +91,7 @@
     {% endif %}
   </div>
   <div class="r">
+    <a class="btn btn-default btn-sm" href="../predictions/">{% trans "Prediction history" %}</a>
     <a class="btn btn-default btn-sm" href="{{ back_url }}">&larr; {% trans "Back to the machine" %}</a>
   </div>
 </div>
@@ -105,6 +107,7 @@
       <option value="software">{% trans "Plugins and services" %}</option>
       <option value="admin">{% trans "Board changes" %}</option>
       <option value="telemetry">{% trans "Telemetry" %}</option>
+      <option value="predictions">{% trans "Predictions" %}</option>
       <option value="system">{% trans "System" %}</option>
     </select>
     <select class="form-control input-sm" data-f="actor" aria-label="{% trans 'Who' %}">
@@ -130,6 +133,7 @@
       <option value="30d">{% trans "Last 30 days" %}</option>
     </select>
     <label><input type="checkbox" id="al-tele" checked> {% trans "Hide telemetry" %}</label>
+    <label><input type="checkbox" id="al-pred" checked> {% trans "Hide predictions" %}</label>
     <button type="button" class="al-link" id="al-clear" style="visibility:hidden">{% trans "Clear filters" %}</button>
   </div>
   <div class="al-status">
@@ -147,7 +151,7 @@
 (function () {
   "use strict";
   var CFG = {{ config_json|safe }};
-  var EMPTY = {q: "", category: "", actor: "", operator: "", outcome: "", since: "", tele: "hide"};
+  var EMPTY = {q: "", category: "", actor: "", operator: "", outcome: "", since: "", tele: "hide", pred: "hide"};
   var F = {}, rows = [], pages = 0, more = false, next = null, top = 0, fresh = {}, open = {};
   var busy = false, err = "", timer = null, ops = [];
 
@@ -193,6 +197,8 @@
     });
     $("al-tele").checked = F.tele !== "show";
     $("al-tele").disabled = F.category === "telemetry";
+    $("al-pred").checked = F.pred !== "show";
+    $("al-pred").disabled = F.category === "predictions";
     $("al-clear").style.visibility = filtersOn() ? "" : "hidden";
   }
   function filtersOn() {
@@ -204,6 +210,7 @@
       if (F[k]) { p.push(k + "=" + encodeURIComponent(F[k])); }
     });
     if (F.tele !== "show") { p.push("hide_telemetry=1"); }
+    if (F.pred !== "show") { p.push("hide_predictions=1"); }
     if (before) { p.push("before_seq=" + encodeURIComponent(before)); }
     return "?" + p.join("&");
   }
@@ -215,7 +222,9 @@
       h = '<div class="al-empty" style="color:#a3302b">' + esc(err) + '</div>';
     } else if (!rows.length) {
       h = '<div class="al-empty">' + (filtersOn() ? "No record matches these filters." +
-          (F.tele !== "show" ? " Telemetry is hidden." : "") : "Nothing recorded for this machine yet.") + '</div>';
+          "" : "No activity to show.") +
+          (F.tele !== "show" && F.category !== "telemetry" ? " Telemetry is hidden." : "") +
+          (F.pred !== "show" && F.category !== "predictions" ? " Predictions are hidden." : "") + '</div>';
     } else {
       h = '<table class="al-tbl"><colgroup><col style="width:150px"><col style="width:18%"><col style="width:12%">' +
         '<col style="width:11%"><col></colgroup><thead><tr><th>Time</th><th>Action</th><th>By</th><th>Result</th>' +
@@ -314,6 +323,7 @@
     s.addEventListener("change", function () { F[s.getAttribute("data-f")] = s.value; changed(); });
   });
   $("al-tele").addEventListener("change", function () { F.tele = this.checked ? "hide" : "show"; changed(); });
+  $("al-pred").addEventListener("change", function () { F.pred = this.checked ? "hide" : "show"; changed(); });
   $("al-clear").addEventListener("click", function () {
     F = JSON.parse(JSON.stringify(EMPTY)); changed();
   });
@@ -325,7 +335,7 @@
   $("al-body").addEventListener("click", function (ev) {
     var rel = ev.target.getAttribute && ev.target.getAttribute("data-related");
     if (rel) {
-      F = JSON.parse(JSON.stringify(EMPTY)); F.q = rel; F.tele = "show"; changed(); return;
+      F = JSON.parse(JSON.stringify(EMPTY)); F.q = rel; F.tele = "show"; F.pred = "show"; changed(); return;
     }
     var tr = ev.target.closest ? ev.target.closest("tr.al-row") : null;
     if (tr) { toggle(tr); }

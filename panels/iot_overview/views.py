@@ -208,6 +208,8 @@ def board_rows(payload, request=None):
             "revision": twin.get("revision"),
             "desired": twin.get("desired") or {},
             "reported": twin.get("telemetry") or {},
+            # Latest model output, for the warning in the machine list.
+            "prediction": twin.get("prediction") or {},
             "attributes": attrs,
             # shown as "name (id)" wherever the owner appears
             "owner_name": user_name(request, attrs.get("owner")),
@@ -323,6 +325,13 @@ class ActivityView(TemplateView):
         return context
 
 
+class PredictionsView(ActivityView):
+    """One machine's predictions, each beside the reading it was made from.
+    Same context as the activity log; the rows come from board_predictions."""
+    template_name = 'iot/iot_overview/predictions.html'
+    page_title = _("Prediction history")
+
+
 @require_GET
 def data(request):
     payload, error = fetch_boards()
@@ -338,7 +347,7 @@ def data(request):
 
 # The filters the activity search accepts, passed through to the aggregator
 # and nothing else. The aggregator validates each value again.
-ACTIVITY_PARAMS = ("q", "category", "hide_telemetry", "actor", "outcome",
+ACTIVITY_PARAMS = ("q", "category", "hide_telemetry", "hide_predictions", "actor", "outcome",
                    "operator", "since", "before_seq", "limit")
 
 
@@ -441,6 +450,30 @@ def board_activity(request, uuid):
                          "has_more": bool(data.get("has_more")),
                          "next_before": data.get("next_before"),
                          "operators": data.get("operators") or []})
+
+
+@require_GET
+def board_predictions(request, uuid):
+    """One page of predictions paired with their readings, from the audit log
+    through the aggregator. Always 200 with an `error` the page can show."""
+    params = {}
+    for k in ("before_seq", "limit"):
+        v = request.GET.get(k)
+        if v:
+            params[k] = v[:20]
+    empty = {"rows": [], "has_more": False, "next_before": None}
+    try:
+        r = requests.get("%s/board/%s/predictions" % (DASHBOARD.rstrip("/"), uuid),
+                         params=params, timeout=READ_TIMEOUT)
+    except Exception as exc:
+        LOG.warning("iot_overview: predictions unavailable for %s: %s", uuid, exc)
+        return JsonResponse(dict(empty, error="Prediction history unavailable: cannot "
+                                 "reach the audit service (s4t-audit-logger)"))
+    if r.status_code != 200:
+        return JsonResponse(dict(empty, error="Prediction history unavailable: %s" % (
+            "the audit service has no such route; rebuild s4t-audit-logger"
+            if r.status_code == 404 else "the audit service answered HTTP %d" % r.status_code)))
+    return JsonResponse(as_json(r))
 
 
 # =========================================================================

@@ -1,0 +1,53 @@
+# Bearing life-stage prediction model (SmartE-Unime-proj/ML-AnomalypredictionModule).
+#
+# OVERLAY. Needs the twin layer; add it after the files you already use:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.ditto.yml \
+#                  -f docker-compose.bearing-ml.yml up -d --build
+#
+# Before the first start, and once per host:
+#   1. clone the model next to this repository (or set BEARING_ML_CONTEXT)
+#   2. python3 scripts/bearing_ml.py setup      writes conf_ml/bearing.env
+#
+# The model polls GET /twin/<uuid>/status and writes POST /twin/<uuid>/prediction,
+# with its own Keystone account (role twin_predictor, never admin). Horizon's
+# IoT Overview shows the result. Full guide: docs/Bearing_Prediction.md
+
+services:
+  bearing-ml:
+    build:
+      context: ${BEARING_ML_CONTEXT:-../ML-AnomalypredictionModule}
+    image: bearing-ml-api:1.2.1
+    container_name: bearing-ml
+    restart: unless-stopped
+    networks:
+      s4t:
+        aliases: [bearing-ml]
+    depends_on:
+      keystone:
+        condition: service_healthy
+      s4t-twin-api:
+        condition: service_healthy
+    # ADMIN_API_KEY and S4T_AUTH_PROFILES. Gitignored, unlike .env.
+    env_file:
+      - ./conf_ml/bearing.env
+    environment:
+      STATE_DB: /state/state.sqlite3
+    # Host loopback only: used by scripts/bearing_ml.py. Its /snapshots route
+    # has no authentication, so never publish this on 0.0.0.0.
+    ports:
+      - "127.0.0.1:${BEARING_ML_PORT:-18090}:8000"
+    volumes:
+      # Registrations, calibration, 20-reading window and queued writes.
+      - bearing_ml_state:/state
+    deploy:
+      resources:
+        limits:
+          memory: "${MEM_BEARING_ML:-512m}"
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "3" }
+
+volumes:
+  bearing_ml_state:
+    name: s4t_bearing_ml_state

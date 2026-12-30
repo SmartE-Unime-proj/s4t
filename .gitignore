@@ -13,3 +13,4 @@ docs/*.docx
 vm0_report.txt
 vm*_report.txt
 hedi_vm1_s4t.tgz
+conf_ml/bearing.env

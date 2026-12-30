@@ -311,12 +311,15 @@ services:
       # notifications.info queue itself, so with no consumer it only grows.
       # Turn on with KEYSTONE_NOTIFICATIONS=on once the s4t-notify-limit
       # RabbitMQ policy is set (scripts/verify_dlt_integration.sh step 0).
+      # amqp_durable_queues must stay true: the DLT gateway declares the keystone
+      # exchange as durable, and RabbitMQ refuses a second, different declaration.
+      # Without it every event is lost with only an error in the Keystone log.
       # A conf.d file is rewritten or removed on every boot, so keystone.conf
       # itself is never edited for this.
       mkdir -p /etc/keystone/keystone.conf.d;
       if [ \"${KEYSTONE_NOTIFICATIONS:-off}\" = \"on\" ]; then
         echo '[INFO] S4T: Keystone CADF notifications ON';
-        printf '%s\n' '[DEFAULT]' 'notification_format = cadf' 'notification_opt_out =' '' '[oslo_messaging_notifications]' 'driver = messagingv2' \"transport_url = rabbit://openstack:${RABBIT_PASS}@rabbitmq:5672/\" 'topics = notifications' > /etc/keystone/keystone.conf.d/50-s4t-notifications.conf;
+        printf '%s\n' '[DEFAULT]' 'notification_format = cadf' 'notification_opt_out =' '' '[oslo_messaging_notifications]' 'driver = messagingv2' \"transport_url = rabbit://openstack:${RABBIT_PASS}@rabbitmq:5672/\" 'topics = notifications' '' '[oslo_messaging_rabbit]' 'amqp_durable_queues = true' > /etc/keystone/keystone.conf.d/50-s4t-notifications.conf;
       else
         rm -f /etc/keystone/keystone.conf.d/50-s4t-notifications.conf;
       fi;
